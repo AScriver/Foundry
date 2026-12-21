@@ -23,7 +23,8 @@ function routes(factory, nodes, writer) {
       for (const outcome of active ? outcomes : ['skipped']) {
         const branch = ['yes', 'no'].includes(outcome) ? outcome : undefined;
         const results = { ...state.results, [node.id]: { status: branch ? 'completed' : outcome, branch } };
-        const labels = branch || outcome === 'failed' ? [...state.labels, node.name + ': ' + outcome] : state.labels;
+        const labels = branch || outcome === 'failed'
+          ? [...state.labels, node.name + (node.name.endsWith('?') ? ' ' : ': ') + outcome] : state.labels;
         next.push({ results, labels });
       }
     }
@@ -33,6 +34,24 @@ function routes(factory, nodes, writer) {
   const recovered = ({ results }) => nodes.every(node => results[node.id].status !== 'failed' ||
     handlers.some(edge => edge.from === node.id && results[edge.to].status === 'completed'));
   return { states: states.filter(recovered), truncated };
+}
+
+// Match preflight selections, not arbitrary commands or their output.
+function pythonSuite(node) {
+  if (node.type !== 'check' || !node.checks?.includes('command') || !Array.isArray(node.argv)) return;
+  const [python, flag, module, runner, ...args] = node.argv;
+  if (python !== 'python' || flag !== '-B' || module !== '-m') return;
+  if (runner === 'pytest' && args.length === 2 && args[0] === '-p' && args[1] === 'no:cacheprovider')
+    return runner;
+  if (runner !== 'unittest' || args.shift() !== 'discover') return;
+  if (args[0] === '-s') {
+    const directory = args[1];
+    // Preflight emits project-relative POSIX paths, never drive prefixes or backslashes.
+    if (typeof directory !== 'string' || directory.includes('\\') || /^[A-Za-z]:/.test(directory) ||
+      directory.split('/').some(part => !part || part === '.' || part === '..')) return;
+    args.splice(0, 2);
+  }
+  if (!args.length || (args.length === 2 && args[0] === '-p' && args[1] === '*_test.py')) return runner;
 }
 
 function evidence(node, result, run) {
@@ -69,7 +88,8 @@ export function factoryHealth({ factory, agents, cli, run }) {
   const nodes = allNodes(factory);
   const issues = graphIssues(factory, agents);
   const rows = [];
-  const add = (title, detail, action, gap = false) => rows.push({ title, detail, action: run ? undefined : action, gap });
+  const add = (title, detail, action, gap = false, secondary) =>
+    rows.push({ title, detail, action: run ? undefined : action, secondary: run ? undefined : secondary, gap });
   const edit = (node) => node ? { kind: 'node', node, layerId: factory.layers.find(l => l.nodes.includes(node)).id }
     : { kind: 'node' };
   const settings = { kind: 'factory' };
@@ -86,6 +106,7 @@ export function factoryHealth({ factory, agents, cli, run }) {
     const agent = role(n);
     add(n.name, agent ? [agent.name, agent.access, n.review && 'review'].filter(Boolean).join(' · ') : 'Missing agent', edit(n), !agent);
   }
+  const routeStart = rows.length;
   if (!issues.length) {
     const { states, truncated } = routes(factory, nodes, writer);
     if (truncated) add('Routes', 'Branch limit reached · remaining routes unverified', { kind: 'wiring' }, true);
@@ -97,17 +118,23 @@ export function factoryHealth({ factory, agents, cli, run }) {
       const docs = after.some(n => n.type === 'condition' && n.target === 'docs' && results[n.id].branch === 'yes');
       const suites = after.filter(n => n.type === 'check' || n.type === 'scenario');
       const configured = suites.flatMap(n => n.checks || []);
-      const tests = configured.includes('tests') || (!factory.source && configured.includes('scenario'));
+      const python = suites.map(pythonSuite).find(Boolean);
+      const tests = python || configured.includes('tests') || (!factory.source && configured.includes('scenario'));
       const gate = after.find(n => n.type === 'gate');
       const full = factory.fullVerification && gate;
       const coverage = !last ? 'Read-only · no patch tests required' : docs ? 'Docs only · code tests exempt'
+        : python ? 'Python ' + python + ' configured · ' + (run ? 'coverage unverified' : 'not run')
         : tests ? 'Tests configured' : full ? 'Full verification configured at ' + gate.name
         : configured.includes('command') ? 'Custom command configured · test coverage unknown'
         : 'No code tests after ' + last.name;
       const names = suites.map(n => n.name + ': ' + (n.type === 'scenario' ? 'file assertions'
         : n.checks?.map(c => checks[c]?.[0]).join(', ') || 'no checks'));
-      add(title, [coverage, ...names].join(' · '), edit(suites.find(n => n.type === 'check')),
-        !!last && !docs && !tests && !full);
+      const custom = suites.find(n => n.type === 'check' && n.checks?.includes('command'));
+      const check = custom || suites.find(n => n.type === 'check');
+      const missing = !!last && !docs && !tests && !full;
+      const finding = custom ? 'Custom command · Test coverage unknown' : 'Missing tests';
+      add(missing ? [check?.name || last.name, finding, title].join(' · ') : title,
+        [coverage, ...names].join(' · '), edit(check), missing, missing ? settings : undefined);
       if (last) {
         const review = after.find(n => n.type === 'agent' && n.review && role(n)?.access === 'read-only');
         add(title + ' · Review', review ? 'Independent · ' + review.name : 'No independent review after ' + last.name,
@@ -122,14 +149,22 @@ export function factoryHealth({ factory, agents, cli, run }) {
         edit(output), !!last && !output.patch);
     }
   } else add('Coverage', 'Routes unverified · resolve wiring first', { kind: 'wiring' });
+  const routeEnd = rows.length;
   const repairs = factory.repair === false ? 0 : factory.maxRepairs ?? 1;
   add('Repair & budget', 'Repairs: ' + repairs + ' · tokens: ' + (factory.tokenBudget || 'uncapped') +
     ' · review reserve: ' + (factory.reviewReserve || 0), settings);
   const evidenceRows = run ? nodes.map(n => evidence(n, run.results?.[n.id], run)) : [];
-  const gaps = rows.filter(r => r.gap).length;
-  const summary = evidenceRows.some(r => r.gap) ? 'Failed' : run?.mode === 'preview' ? 'Preview'
+  if (run?.mode === 'live' && run.baseline?.status)
+    evidenceRows.unshift({ title: 'Snapshot baseline', detail: run.baseline.status + ' · not patch verification' });
+  if (run?.mode === 'live' && run.status === 'failed' && !evidenceRows.some(r => r.gap))
+    evidenceRows.unshift({ title: 'Run failed', detail: 'No failed step recorded', gap: true });
+  const findings = rows.filter(r => r.gap);
+  const gaps = findings.length;
+  const summary = run?.mode === 'preview' ? 'Preview' : evidenceRows.some(r => r.gap) ? 'Failed'
     : gaps ? gaps + (gaps === 1 ? ' gap' : ' gaps') : !run ? 'Configured'
     : evidenceRows.some(r => !r.skipped && r.unverified) ? 'Unverified'
     : evidenceRows.some(r => r.skipped) ? 'Skips' : 'Evidence';
-  return { rows, evidenceRows, summary, alert: !!gaps || summary === 'Failed' };
+  const coverage = rows.slice(routeStart, routeEnd).filter(r => !r.gap);
+  const configuration = [...rows.slice(0, routeStart), ...rows.slice(routeEnd)].filter(r => !r.gap);
+  return { rows, findings, coverage, configuration, evidenceRows, summary, alert: !!gaps || summary === 'Failed' };
 }

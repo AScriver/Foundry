@@ -17,13 +17,79 @@ test('switching source leaves valid wiring but removes example coverage; selecti
   assert.equal(summary, '1 gap');
   assert.equal(rows[0].detail, 'Valid graph');
   const gap = rows.find(r => r.gap);
-  assert.match(gap.title, /Docs only\?: no/);
+  assert.match(gap.title, /Docs only\? no/);
   assert.match(gap.detail, /No code tests.*Code checks: Patch integrity/);
   assert.equal(gap.action.node.id, 'tests');
   assert.ok(rows.some(r => r.detail.includes('code tests exempt')));
   assert.deepEqual(factory, snapshot);
   node(factory, 'tests').checks.push('tests');
   assert.deepEqual(gaps(factory), []);
+});
+
+test('missing tests lead design sections once with both shortcuts, never in history', () => {
+  const factory = git();
+  const { findings, coverage, configuration, rows } = inspect(factory);
+  const grouped = [...findings, ...coverage, ...configuration];
+  assert.equal(grouped.length, rows.length);
+  assert.deepEqual(new Set(grouped), new Set(rows));
+  assert.match(grouped[0].title, /^Code checks · Missing tests · .*Docs only\? no/);
+  assert.equal(grouped[0].action.node, node(factory, 'tests'));
+  assert.equal(grouped[0].secondary.kind, 'factory');
+  const frozen = factoryHealth({ run: { factory, agents: starterAgents, mode: 'live' } });
+  assert.ok(frozen.rows.every(row => !row.action && !row.secondary));
+});
+
+test('only enabled preflight Python selections count as configured, never measured', () => {
+  const factory = git();
+  const check = node(factory, 'tests');
+  const discover = ['python', '-B', '-m', 'unittest', 'discover'];
+  const pytest = ['python', '-B', '-m', 'pytest', '-p', 'no:cacheprovider'];
+  check.argv = discover;
+  assert.equal(gaps(factory).length, 1);
+  check.checks.push('command');
+  for (const argv of [discover, [...discover, '-s', 'src/tests'], [...discover, '-p', '*_test.py'],
+    [...discover, '-s', 'tests', '-p', '*_test.py'], pytest]) {
+    check.argv = argv;
+    const health = inspect(factory);
+    assert.equal(health.summary, 'Configured');
+    assert.ok(health.coverage.some(row => /Python (unittest|pytest) configured · not run/.test(row.detail)));
+    const run = { factory, agents: starterAgents, mode: 'live', results: {
+      tests: { status: 'completed', text: 'Custom command\nNode tests\n3 Node test(s) passed.' },
+    } };
+    const result = factoryHealth({ run }).evidenceRows.find(row => row.title === check.name);
+    assert.match(result.detail, /coverage unverified/);
+    assert.doesNotMatch(result.detail, /passed/);
+  }
+  for (const argv of [['node', '--test'], ['dotnet', 'sln', 'list'], [...pytest, '-q'],
+    pytest.slice(0, 4), [...discover, '-s'], [...discover, '-p', '*.py'],
+    ...['../tests', '..\\tests', 'src\\..\\tests', 'C:\\tests', 'C:/tests', 'C:tests',
+      '\\\\server\\tests', '/tests'].map(directory => [...discover, '-s', directory])]) {
+    check.argv = argv;
+    const [finding] = gaps(factory);
+    assert.match(finding.title, /^Code checks · Custom command · Test coverage unknown · .*Docs only\? no/);
+    assert.equal(finding.action.node, check);
+    assert.match(finding.detail, /coverage unknown/);
+  }
+});
+
+test('preview failures stay simulated; failed live runs need no failed step or patch proof', () => {
+  const run = { factory: routedTemplate(), agents: starterAgents, mode: 'preview', status: 'failed',
+    baseline: { status: 'passed' }, results: { tests: { status: 'failed' } } };
+  const preview = factoryHealth({ run });
+  assert.equal(preview.summary, 'Preview');
+  assert.ok(preview.evidenceRows.some(row => /Preview · failed/.test(row.detail)));
+  assert.ok(!preview.evidenceRows.some(row => /baseline/.test(row.title)));
+  run.mode = 'live';
+  run.results = { tests: { status: 'skipped' } };
+  const live = factoryHealth({ run });
+  assert.equal(live.summary, 'Failed');
+  assert.equal(live.alert, true);
+  assert.ok(live.evidenceRows.some(row => row.gap && /No failed step/.test(row.detail)));
+  assert.ok(live.evidenceRows.some(row => /skipped · unverified/.test(row.detail)));
+  assert.ok(live.evidenceRows.some(row => /No result · unverified/.test(row.detail)));
+  assert.ok(live.evidenceRows.some(row => /baseline/.test(row.title) && /passed · not patch verification/.test(row.detail)));
+  run.status = 'completed';
+  assert.equal(factoryHealth({ run }).summary, 'Unverified');
 });
 
 test('continuing after a failed check is diagnostic, not a test bypass', () => {
@@ -67,7 +133,7 @@ test('report-only handoff flags every writing route and links to the output edit
   const findings = gaps(factory);
   assert.equal(findings.length, 2);
   for (const row of findings) {
-    assert.match(row.title, /Docs only\?: (yes|no) · Handoff/);
+    assert.match(row.title, /Docs only\? (yes|no) · Handoff/);
     assert.ok(row.detail.includes(output.name));
     assert.match(row.detail, /patch export disabled/);
     assert.equal(row.action.kind, 'node');
