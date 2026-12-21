@@ -1,0 +1,154 @@
+dialog.wide:has(.health-switch + .health-detail[hidden]) {
+  width: min(960px, 95vw);
+}
+dialog .body:has(.health-switch + .health-detail[hidden]) {
+  gap: 10px;
+  padding-block: 12px;
+}
+.health-switch,
+.env-bar,
+.env-meta,
+.env-counts,
+.env-stacks,
+.env-buttons,
+.environment h3 {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.health-switch {
+  padding: 4px;
+  background: var(--bg);
+  border-radius: 11px;
+}
+.health-switch button {
+  flex: 1 1 120px;
+  background: transparent;
+  border-color: transparent;
+  color: var(--muted);
+}
+.health-switch button[aria-pressed=true] {
+  color: var(--light);
+  background: #2b2c34;
+  border-color: #41424d;
+}
+.health-switch button[aria-pressed=true] svg,
+.environment h3 svg,
+.env-warning {
+  color: var(--orange);
+}
+.health-switch button,
+.env-buttons button {
+  white-space: normal;
+  height: auto;
+  min-height: 34px;
+  max-width: 100%;
+  padding: 6px 10px;
+}
+.environment,
+.env-stack,
+.env-grid,
+.env-tools {
+  display: grid;
+  gap: 10px;
+  grid-template-columns: minmax(0, 1fr);
+}
+.environment {
+  font-size: 13px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.environment section {
+  min-width: 0;
+  padding: 10px 12px;
+  background: var(--panel);
+  border: 1px solid #343640;
+  border-radius: 10px;
+}
+.env-bar {
+  justify-content: space-between;
+}
+.env-stacks span {
+  padding: 2px 8px;
+  font-size: 12px;
+  color: #baceff;
+  background: #252e44;
+  border-radius: 5px;
+}
+.environment h3 {
+  font-size: 14px;
+}
+.environment h3 svg {
+  width: 17px;
+  height: 17px;
+}
+.environment section > * + * {
+  margin-top: 7px;
+}
+.environment p,
+.env-meta > span {
+  color: #adb1c0;
+}
+.env-meta svg,
+.env-error svg {
+  vertical-align: middle;
+}
+.environment details {
+  padding: 4px 8px;
+}
+.env-meta details[open] {
+  flex-basis: 100%;
+}
+.env-meta p {
+  margin: 0;
+  font-size: 12px;
+}
+.env-counts span {
+  flex: 1 1 80px;
+  text-align: center;
+  background: #252e44;
+  color: #baceff;
+  padding: 4px;
+  border-radius: 6px;
+  font-size: 12px;
+}
+.env-counts strong {
+  display: block;
+  font: bold 19px var(--mono);
+  color: var(--light);
+}
+.environment code {
+  font: 12px var(--mono);
+  white-space: pre-wrap;
+}
+.environment ul {
+  margin-bottom: 0;
+  padding-left: 18px;
+}
+.env-grid {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 315px), 1fr));
+  align-items: start;
+}
+.env-tools {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 94px), 1fr));
+  gap: 6px;
+}
+.env-tools > div {
+  padding: 5px 7px;
+  background: var(--bg);
+  border-radius: 6px;
+  font-size: 12px;
+}
+.env-found {
+  color: var(--good);
+}
+.env-error,
+.environment .env-error svg {
+  color: var(--red);
+}
+.environment label,
+.environment meter {
+  display: block;
+  width: 100%;
+}

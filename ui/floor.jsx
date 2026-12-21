@@ -696,7 +696,7 @@ export function Floor({ factory, agents, run, open, onChange, cli }) {
         <IconButton label="Fit to view" icon={Scan} onClick={() => setView(geo.fit)} />
       </div>
       <div className="tools manage">
-        <Health health={health} run={run} open={open} wiring={wiring} />
+        <Health health={health} factory={factory} cli={cli} run={run} open={open} wiring={wiring} />
         <i />
         {!run && shifted && <IconButton icon={RotateCcw} label="Reset layout" onClick={resetLayout} />}
         <button

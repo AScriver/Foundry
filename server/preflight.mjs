@@ -22,12 +22,59 @@ function tool(name) {
   return { name, available: !!found && !alias, version: name === 'node' ? process.version : '' };
 }
 
-async function sample(cwd, name) {
+const dependencyFiles = [
+  ['Node', /^package\.json$/i, /^(?:package-lock\.json|npm-shrinkwrap\.json|yarn\.lock|pnpm-lock\.yaml|bun\.lockb?)$/i],
+  ['Python', /^(?:pyproject\.toml|requirements.*\.txt|Pipfile|setup\.py|setup\.cfg)$/i, /^(?:Pipfile|poetry|uv|pdm)\.lock$/i],
+  ['.NET', /^(?:.+\.(?:cs|fs|vb)proj|Directory\.Packages\.props|packages\.config)$/i, /^packages\.lock\.json$/i],
+  ['Go', /^go\.(mod|work)$/, null, /^go\.(work\.)?sum$/],
+  ['Rust', /^Cargo\.toml$/, /^Cargo\.lock$/],
+  ['Java', /^(?:pom\.xml|build\.gradle(?:\.kts)?|libs\.versions\.toml)$/, /^(?:buildscript-)?gradle\.lockfile$/],
+];
+
+function inventory(files) {
+  const result = { manifests: 0, lockfiles: 0, checksums: 0, entries: [], overflow: 0, declared: null };
+  for (const file of files) {
+    const name = path.posix.basename(file);
+    for (const [ecosystem, manifest, lock, checksum] of dependencyFiles) {
+      const kind = manifest.test(name) ? 'manifest' : lock?.test(name) ? 'lockfile'
+        : checksum?.test(name) ? 'checksum' : null;
+      if (!kind) continue;
+      result[kind + 's']++;
+      if (result.entries.length < 32 && file.length <= 512)
+        result.entries.push({ ecosystem, kind, file });
+      else result.overflow++;
+      break;
+    }
+  }
+  return result;
+}
+
+function declarations(text) {
+  const record = (value) => value && typeof value === 'object' && !Array.isArray(value);
+  try {
+    const pkg = JSON.parse(text);
+    if (!record(pkg)) return null;
+    const counts = {};
+    for (const section of ['dependencies', 'devDependencies', 'peerDependencies', 'optionalDependencies']) {
+      const group = Object.hasOwn(pkg, section) ? pkg[section] : {};
+      if (!record(group) || Object.values(group).some(value => typeof value !== 'string')) return null;
+      counts[section] = Object.keys(group).length;
+    }
+    return counts;
+  } catch {
+    return null;
+  }
+}
+
+async function sample(cwd, name, dependencies) {
   const file = await open(path.join(cwd, name), 'r');
   try {
-    const data = Buffer.alloc(64 * 1024);
+    const limit = 64 * 1024;
+    const data = Buffer.alloc(limit + (dependencies ? 1 : 0));
     const { bytesRead } = await file.read(data);
-    return data.toString('utf8', 0, bytesRead);
+    const text = data.toString('utf8', 0, Math.min(limit, bytesRead));
+    if (dependencies && bytesRead <= limit) dependencies.declared = declarations(text);
+    return text;
   } finally {
     await file.close();
   }
@@ -55,7 +102,7 @@ function detect(files) {
   return { stacks, runtimes, has };
 }
 
-async function profile(cwd, files, has, warnings) {
+async function profile(cwd, files, has, warnings, dependencies) {
   const js = has(/\.[cm]?js$/i);
   const nodeSuites = files.filter((name) =>
     /(?:^|\/)(?:test(?:[-.][^/]*)?|[^/]+[.-]test|test\/.+)\.[cm]?[jt]s$/i.test(name),
@@ -63,7 +110,7 @@ async function profile(cwd, files, has, warnings) {
   const pythonSuites = files.filter((name) => /(?:^|\/)(?:test[^/]*|[^/]+_test)\.py$/i.test(name));
   let node = nodeSuites.length > 0;
   if (files.includes('package.json')) {
-    const manifest = await sample(cwd, 'package.json');
+    const manifest = await sample(cwd, 'package.json', dependencies);
     if (/"(?:dev|peer|optional)?dependencies"\s*:\s*\{\s*"/i.test(manifest))
       warnings.push(
         'Dependencies are not installed in the snapshot. Only committed files and local tools are available.',
@@ -200,7 +247,8 @@ export async function preflightWorkspace(cwd, factory, signal) {
   const { stacks, runtimes, has } = detect(files);
   report.revision = await readFile(path.join(path.dirname(cwd), 'revision'), 'utf8');
   Object.assign(report, { stacks, files: files.length, bytes: size });
-  const detected = await profile(cwd, files, has, report.warnings);
+  report.inventory = inventory(files);
+  const detected = await profile(cwd, files, has, report.warnings, report.inventory);
   const graph = allNodes(factory);
   const nodes = graph.filter((n) => n.type === 'check');
   if (

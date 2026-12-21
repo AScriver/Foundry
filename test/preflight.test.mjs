@@ -11,6 +11,62 @@ import { committedTests, prepareWorkspace, resolveSource, runCheck, verifyProjec
 
 const execute = promisify(execFile);
 
+async function inventoryFixture(t) {
+  const dir = await mkdtemp(path.join(await realpath(tmpdir()), '.inventory-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const cwd = path.join(dir, 'project');
+  await mkdir(cwd);
+  await writeFile(path.join(dir, 'revision'), 'fixture');
+  return cwd;
+}
+
+test('static inventory reports nested manifests and locks without names or specifications from declarations', async t => {
+  const cwd = await inventoryFixture(t);
+  const files = [
+    ['Node', 'package.json', 'pnpm-lock.yaml'],
+    ['Python', 'pyproject.toml', 'uv.lock'],
+    ['.NET', 'app.csproj', 'packages.lock.json'],
+    ['Go', 'go.mod', 'go.sum', 'checksum'],
+    ['Go', 'go.work', 'go.work.sum', 'checksum'],
+    ['Rust', 'Cargo.toml', 'Cargo.lock'],
+    ['Java', 'build.gradle.kts', 'gradle.lockfile'],
+  ];
+  await mkdir(path.join(cwd, 'nested'));
+  await writeFile(path.join(cwd, 'nested', 'unrelated.lockfile'), '');
+  for (const [ecosystem, manifest, lock] of files) {
+    for (const name of [manifest, lock]) await writeFile(path.join(cwd, 'nested', name), ecosystem);
+  }
+  await writeFile(path.join(cwd, 'package.json'), JSON.stringify({
+    dependencies: { privateName: 'privateSpec', other: '*' }, devDependencies: { other: '*' },
+    optionalDependencies: { extra: '*' },
+  }));
+  const report = await preflightWorkspace(cwd, example);
+  const { manifests, lockfiles, checksums, entries, overflow, declared } = report.inventory;
+  assert.deepEqual([manifests, lockfiles, checksums, overflow], [8, 5, 2, 0]);
+  assert.equal(entries.some(e => e.file === 'nested/unrelated.lockfile'), false);
+  for (const [ecosystem, manifest, lock, kindLabel = 'lockfile'] of files) {
+    for (const [kind, file] of [['manifest', manifest], [kindLabel, lock]]) {
+      assert.deepEqual(entries.find(e => e.file === 'nested/' + file), { ecosystem, kind, file: 'nested/' + file });
+    }
+  }
+  assert.deepEqual(declared, { dependencies: 2, devDependencies: 1, peerDependencies: 0, optionalDependencies: 1 });
+  assert.doesNotMatch(JSON.stringify(report), /privateName|privateSpec/);
+  assert.equal(report.baseline.status, 'not-run');
+});
+
+test('inventory keeps totals beyond the sample and does not guess absent, malformed or oversized counts', async t => {
+  const cwd = await inventoryFixture(t);
+  for (let i = 0; i < 40; i++) await writeFile(path.join(cwd, 'requirements-' + i + '.txt'), '');
+  for (const content of [null, '{', '{"dependencies":[]}', '{}'.padEnd(65537)]) {
+    if (content !== null) await writeFile(path.join(cwd, 'package.json'), content);
+    const { inventory } = await preflightWorkspace(cwd, example);
+    assert.equal(inventory.declared, null);
+    assert.equal(inventory.manifests, content === null ? 40 : 41);
+    assert.equal(inventory.entries.length, 32);
+    assert.equal(inventory.overflow, inventory.manifests - 32);
+  }
+});
+
 test('Foundry suite discovery uses the selected commit rather than checkout files', async (t) => {
   const { source } = await fixture(t, { 'test/metrics.test.mjs': 'throw Error()' });
   await writeFile(path.join(source, 'test', 'custom.test.mjs'), '');
