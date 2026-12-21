@@ -1,118 +1,74 @@
 # Foundry
 
-Foundry is a local, single-operator workbench for building software factories. A factory turns a task into a repeatable workflow of **agents, routes, automated checks, decisions and deliverables**. The editor is also the run monitor.
+Foundry is a **visual software factory for local Git projects**. Connect Codex agents, automated checks and human approvals on a canvas. Reuse the workflow for each bug report or feature request, then review the resulting patch before it reaches your repository.
 
-**[Open Foundry](http://127.0.0.1:4319/)** · [Why these layers?](FACTORY-DESIGN.md) · [Third-party notices](THIRD-PARTY.md)
+[Quick start](#quick-start) · [Connect a repository](#connect-a-repository) · [Operator guide](docs/operator-guide.md) · [Design](FACTORY-DESIGN.md) · [Development](#development)
 
-## Start here
+![Foundry’s routed delivery workflow. A developer’s patch goes through code or documentation checks, then independent review and human approval before delivery.](docs/images/routed-delivery.jpg)
 
-1. On Windows, double-click **Start Foundry.cmd**. It reuses a running server or starts one, then opens the app. The UI is already built. The server listens only on `127.0.0.1:4319`.
-2. Open **Routed delivery** for the advanced example, or **Feature delivery** for the original automatic layout. Use the factory name to switch. **Guide** explains the example. These installed factories use the local shipping fixture; a fresh installation can create the routed one with **New factory → Routed delivery · Docs or code**.
-3. **Preview** animates the schedule and pauses at the gate without invoking Codex, copying the project or running tests. It saves a preview record only.
-4. **Run factory** opens a live-run confirmation. The supplied example uses a small JavaScript shipping calculator. Codex adds free standard shipping at $50 and writes boundary tests. Real agents use your signed-in Codex account, which can consume usage.
-5. Watch **Activity** or select a node for its evidence. **Pause** takes effect between layers; **Stop** cancels active work. At **Review & decide**, read the patch and test results. Request changes sends a written note back to the writer if a repair remains. Reject ends the run but preserves the checkpoint. Approve allows the next layer to start. In this example, that's a local Git patch and JSON report.
-6. **Run history** retains separate Live and Preview records. Open a run, select **Artifacts** to inspect or download its files, then **Editor**. The working copy stays separate. Nothing automatically updates a source checkout, pushes, merges or deploys.
+*Routed delivery selects checks based on the files that changed. Dashed lines show where failed checks can send work back for repair.*
 
-The installed project includes a completed live test and a completed simulation. For the live example, the implementing agent changed two files. The resulting patch was reviewed and approved by the setup assistant **as a local test**, not by the account owner. It was then applied to another clean example copy: five Node tests, 21 shipping-rate assertions and six invalid-input assertions passed. This is evidence for this fixture, not proof that arbitrary repositories will work.
+## Quick start
 
-## Try the reference setup
+On **Windows**, install **Node.js 24+** and **Git**. Live agent steps use your existing signed-in **Codex** installation. You can try the designer and preview a run without making a model request.
 
-The installed **Routed delivery** has eight layers and nine nodes. After planning and implementation, a condition checks the paths in the actual diff, including deleted files and both sides of a rename. Only a nonempty set of .md, .markdown, .rst or .adoc paths takes the documentation branch. The other branch runs code checks. Both lead to an independent reviewer, an approval and a local handoff. The bundled example retains the independent pricing contract even on the docs branch. If a project runs executable documentation or builds a site from these files, keep its full checks on both branches.
+```powershell
+git clone https://github.com/AScriver/Foundry.git
+Set-Location Foundry
+node open.mjs
+```
 
-The reference sets a **350,000 reported-token threshold**, two shared repair attempts and mandatory approval. The threshold is a starting setting, not a guarantee or a measured optimum. In Preview, file-based conditions use their configured simulated outcome. Try changing **Docs only? → Simulated preview result** to Yes, preview the alternate path, then Undo. Preview never inspects project files.
+You can also double-click **Start Foundry.cmd**. Both launchers open [Foundry in your browser](http://127.0.0.1:4319/). The UI is prebuilt. No package installation is required to start the app.
 
-## Build a factory for your own project
+### Try the shipping example
 
-- Open the **factory name menu → New factory**. Start with feature delivery, routed delivery, a read-only assessment, a duplicate or a blank work layer. Factory settings beside the name control the source and repair policy.
-- Select **Local Git project** and enter the absolute path to the root of a **trusted** local repository. Choose a committed local branch, tag, commit ID or HEAD. **Scan project** checks a disposable snapshot without executing project code. Apply compatible suggestions and review the changes. **Run baseline** in the run dialog optionally executes configured test suites and project commands before spending model usage; a second static scan is mandatory during live intake. A recorded baseline is tied to its factory and commit. A check failing identically on that baseline blocks delivery without retrying the writer. Different errors from an already failing suite are not assumed to be new regressions. It excludes local edits, untracked files, history, remotes and uncommitted dependencies. The snapshot uses a fresh repository. Dependencies are not installed. Tracked secrets are still files: don't point this at repositories containing them.
-- Edit **Task brief** to set the default task and acceptance criteria. Changes made in the run dialog are one-run overrides. Changing to Git removes the bundled shipping scenario and example-only task defaults. Review the other checks before running.
-- **Agents → New agent** creates a reusable Foundry profile, not a system-wide Codex configuration. Set instructions, read-only or workspace-write access, a time limit, and optional model and effort overrides. Leave these defaults blank unless your account supports the override. Return to **Factories → Add node** to assign the profile.
-- **Manage layers** renames and reorders stages. Add a node to an existing layer or put it in a new layer. Move a node by editing its Layer. A layer can hold four read-only agents/checks in parallel; each writer or operator gate needs its own layer. Auto wiring connects adjacent layers. For precise routing, drag between ports (or click each port), then click a wire to edit the condition. Dragging a card changes its position, not its execution layer. Use **Manual wiring** to inspect the routes or return to automatic links. An empty layer is a draft until populated or removed.
-- **Test suite** can combine patch integrity, changed JavaScript parsing, Node tests, or a project command. The example has additional independent shipping checks. For a non-JavaScript repository, remove the JavaScript-specific checks. A syntax check without changed JavaScript is visibly skipped, not passed. An empty Node suite does not count as success.
-- **Project command** executes a supported local program directly under a read-only Codex sandbox, without a model call or shell. Use one literal argument per line. Example: choose `python`, then enter `-m` and `unittest` on separate lines. Use separate check nodes for more commands. Available choices are Node, Python, Git, Go, Cargo, Java and .NET, subject to local PATH. A nonzero exit blocks the next layer. Tools needing dependency installs, network, cache writes or build outputs may not work in this profile.
-- Place review and approval **after the last writer**. A blocking reviewer must return PASS. An explicit REVISE or repairable test failure can send feedback to the preceding writer or an earlier writer chosen under **Routing, context & output**. Up to three repairs per run are shared by automatic retries and operator requests. Missing verdicts or CLI failures are not automatic requests to rewrite the code.
+1. In **Feature delivery**, read the **Task brief**: make standard shipping free on orders of `$50` or more while keeping express shipping at `$15`.
+2. Select **Preview**. Follow the steps to **Review & decide**, then select **Approve preview**. This simulates the route without reading a project, running tests or calling a model.
+3. For a real change, return to **Editor** and select **Run factory → Start live run**. Live agents use your Codex account. At the approval step, inspect the diff and check results. Did the tests cover both `$49.99` and `$50.00`?
+4. After approval, open **Artifacts** to inspect the Git patch and JSON report.
 
-### Check structured output
+## Connect a repository
 
-**Verify → JSON contract** checks a regular UTF-8 workspace file (up to 1 MiB, no links) without running code. In `result.json`, select `/items/0/ready` and compare with `true`. A blank JSON Pointer selects the root; use zero-based indices without leading zeros, `~1` for slash and `~0` for tilde (500 characters max).
+> [!IMPORTANT]
+> Select the **Git root**, not a project subfolder. The entire selected commit must fit within **10,000 regular files and 64 MiB**. Symlinks and submodules are unsupported. **Change scope** restricts the patch, not the snapshot size.
 
-Automatic repair requires a completed writer as the first node of the immediately previous layer. If guards or routers intervene, choose the writer under **Routing → Repair target**. JSON checks omit selectors and values from feedback. Add an optional non-sensitive failure hint (one line, up to 160 characters) to guide repairs. Only a failed assertion shares its hint with the report and repair writer.
+Open the factory name menu and select **New factory**. Choose a starting point:
 
-Mix these scenario assertions with file or change checks. **JSON scalar equals** takes one JSON literal (up to 2,000 characters; numbers within the finite safe range). Missing, `null`, `false` and `"false"` are distinct. **JSON type** checks object, array, string, number, boolean or null. Preview skips reads. These checks verify output structure or values, not behavior.
+| Template | Use it when |
+| --- | --- |
+| **Read-only project assessment** | You want an investigation and recommendations before anyone edits code. |
+| **Feature delivery** | A bug fix or feature can follow one set of checks. |
+| **Routed delivery · Docs or code** | Documentation-only changes need different checks. Both routes still require review and approval. |
 
-### Check changed paths
+1. Choose **Local Git project**. Enter the absolute repository path and a local branch, tag, commit ID or `HEAD`.
+2. Select **Scan project**. Review the suggested checks and choose tests that exercise your application. The scan does not run project code or install dependencies.
+3. Select **Create factory**. Open **Run factory**, enter a brief and acceptance criteria, then use **Run baseline** to check the unchanged commit before starting a live run.
 
-Place these nodes after the writer. Enter one literal, case-sensitive Git path per line: `README.md` matches only that file; `src/` covers its subtree, not `src-old/`. Use up to 32 lines (500 characters each, 4,096 total), without blanks, globs, backslashes, traversal or `.git`. The diff includes unignored additions, deletions and both sides of renames.
+Foundry works in a separate snapshot. Uncommitted edits and untracked files stay in your checkout. Approval does not merge or deploy anything. For an approved patch, **Deliver → Create local branch** creates a new branch without switching your checkout. Opening a draft pull request is a separate, optional GitHub action.
 
-- **Flow → Changed paths?** routes Yes on any match, otherwise No. Wire both branches manually and select a simulated branch for preview.
-- **Verify → Change scope** requires a nonempty diff with every path covered.
-- **Verify → Protected paths** blocks any match and allows an empty diff.
+## Operating a factory
 
-Verify rules can share a scenario with file assertions and send failures back for repair. Preview skips inspection. Path checks do not establish test coverage.
+- **[Design the workflow](docs/operator-guide.md#design-the-workflow)** — assign agents, connect branches and see which routes lack checks.
+- **[Verify changes](docs/operator-guide.md#verify-changes)** — restrict changed paths, validate JSON and configure project commands.
+- **[Run and recover](docs/operator-guide.md#run-and-recover)** — queue tasks, limit retries and resume interrupted work.
+- **[Review results](docs/operator-guide.md#review-results)** — inspect evidence, deliver patches and compare workflow revisions.
 
-## Design, operate and improve
+## Data and privacy
 
-- **Add node** searches role templates, reusable profiles, check suites, scenarios and control steps. Conditions can inspect the brief, criteria, selected earlier results, workspace files or actual changed paths. Independent file assertions (exists, absent, includes or excludes) live in the factory definition. They supplement behavioral tests, not replace them.
-- **Routes** go forward across layers. Each source must finish before the destination starts. All requires every source to match; Any requires one or more matches. Multiple routes from the same source are alternatives. A skipped step never activates a wire. Failure routes can collect diagnostics but cannot turn failure into success. Dashed repair routes are bounded returns, not general cycles.
-- **Inputs and evidence**: manually wired nodes default to direct incoming reports. Automatic wiring includes earlier connected results. Select a subset of ancestors or none, and name the output. Only matched paths contribute. Earlier reports are limited to 3,200 characters per source. The task and acceptance criteria are always separate. Inspect a run's wires, node attempts, actual assembled prompt, reported tokens, activity, changed files and patch. Availability varies for older records. CLI activity excludes raw commands and private reasoning.
-- **Versions**: the ⋯ menu beside the factory name opens **Factory tools**. Each save records a workspace revision. Ctrl+Z/Ctrl+Y undo/redo recent changes within this tab, creating new revisions. Label a revision in **Version history**. Restore a selected factory, or open a prior run and use **Restore run as factory**. Both make an independent copy with its own profiles. A normal duplicate may share roles; fork them in Agents. **Reusable blocks** save adjacent work layers, profiles and internal routes. Reconnect external edges after manual insertion.
-- **Queue** freezes the workflow and selected roles at enqueue. Live tasks also pin the source commit; if it moves, the job stops before agents. Add a local-time schedule, move a task to the front, run it immediately or remove it. Starting the queue dispatches eligible tasks, including new tasks explicitly added to the running queue. One job executes at a time. Up to eight additional approvals can wait while unrelated projects proceed. Use Queue to reopen them. Project identity uses normalized local paths. Leave the server running for scheduled work; restart pauses dispatch.
-- **Recovery**: for a failed, rejected or interrupted run, **Resume** uses the preserved workflow and workspace if available. Earlier results are reused; affected layers rerun and approval must be obtained again. A damaged or changed checkpoint can require a fresh run. A failed writer may leave an unapproved diagnostic patch. **Replay** starts from a fresh snapshot and current settings with the old brief and criteria.
-- **Learning**: Analytics separates live work from previews, tracks completion, first pass, attempts, reported tokens and work vs. wait time. Review evidence before using **Save lesson**. Saved guidance goes into future prompts for that factory; it does not update queued snapshots, train model weights or change permissions. Review or remove it in **Factory tools → Factory lessons**.
-- **Regression checks**: pick **Factory tools → Test cases**. The installed setup includes *Shipping threshold and express orders* from the proven live run. Choose **Compare versions** to queue the same case against two versions of that factory. Start both from the paused queue after reviewing their commands. **Analytics → Compare revisions** matches the latest live result per identical source, commit, brief and criteria. Time and token comparisons require success on both sides. Lost checks or approvals trigger a warning; equal check counts cannot establish equal behavioral coverage. A single result is not a trend.
-- **Git delivery**: a completed Git run with a matching final approval and patch can create a new local foundry/ branch after confirmation. Foundry verifies the base, working copy and reviewed bytes, and uses a temporary Git index; it does not switch the original checkout. Optional GitHub.com actions use the installed GitHub CLI (gh). Import reads an issue into a draft. A separate confirmation pushes a newly named branch and opens a draft PR. A push may start remote CI and is not undone if PR creation fails. Refresh CI and review explicitly. Foundry does not merge, deploy, watch issues continuously, or post comments.
+The server listens on the loopback interface only. Codex can still send project context to your configured provider. Use trusted repositories and keep credentials out of tracked files, task briefs and command arguments.
 
-## Turn a project correction into a lasting check
-
-1. Start with **New factory → Routed delivery · Docs or code → Local Git project**. Supply the repository root and ref. Use **Scan project**, apply compatible suggestions and inspect the actual checks. Do not reuse the Foundry maintenance profile by just changing its path. Its application-specific checks stay attached.
-2. Run an ordinary job. A passing baseline helps distinguish new failures from old ones. **Analytics → Live runs → Improvements → Project improvements** picks up verification failures, reviewer corrections and rework, even if the run eventually succeeded. Nothing needs to be left running between jobs. No external issue monitor, model training or automatic dispatch is involved.
-3. Open the source run. A recurring symptom is not necessarily the same defect. Replace the proposed brief with the actual behavior and acceptance criteria. Raw logs and old instructions are not passed through. Prefer removing an invalid choice in the API or adding a deterministic test. For instance, after a rounding regression, verify that one item beyond each of 20 exact bin capacities requires one more bin.
-4. Choose a factory for the **same checkout and ref**, with mandatory approval, a writer, patch integrity, tests or a project command for code changes, a blocking read-only reviewer and patch export. The standard routed docs-only path can omit the code suite. Review the commands; the quality of a custom command depends on what it really checks.
-5. **Authorize & queue live task** runs preflight and requires a green baseline at the current commit. Review and start the paused queue separately. New commits after queueing or a replacement checkout stop delivery. Failed baselines need diagnosis first; the ordinary run dialog remains available for repairs.
-6. Review evidence and decide at the gate. Promote the matching patch from Improvements to a **new local branch**. Inspect or integrate it separately and record the validation result. Closure is your recorded assessment, not proof of a merge. New matching evidence reopens the finding and keeps its previous receipt. One factory pointed at another repository will not reuse this project's task.
-
-**Measure:** On the Analytics overview, filter **Tokens by agent** to an individual factory revision. Commands are starts, not unique operations or cost. A partial total covers only attempts with counters. The filter does not change the other panels or matched comparisons.
-
-## Improve Foundry with Foundry
-
-1. Use **Routed delivery · Foundry**. For a fresh copy of the routed workflow, expand **Optional · Maintain Foundry itself** and select **Use this Foundry** in Factory settings. The server identifies this installation, reuses a linked checkout or creates a detached sibling, and targets the current local **branch**, not uncommitted files. Keep the linked worktree registered. An installation that contains run storage cannot be its own direct workspace source.
-2. Keep **Require full Foundry verification** on. This profile needs a writer, real checks and review, a final approval gate after the writer, and patch export. The normal in-workspace checks are intentionally smaller: they cannot prove the frontend builds or run every filesystem fixture and opt-in sandbox test. Inspect the configured commands. Browser testing is separate.
-3. Open **Analytics → Live runs → Improvements → Foundry maintenance**. A finding is a rule over a finished job, not proof that the proposed fix is correct. Review the actual source evidence, refine the brief and acceptance criteria, then save or dismiss. If prior changes already address a finding, do not run the old proposal again. New evidence can bring a finding back.
-4. Select the implementation factory with the queue paused and authorize a task. This checks the proposed route, runs preflight and a baseline, then queues the exact configuration and commit. It does **not** launch a worker until you run the queued task. Editing the factory later will not change that task.
-5. Inspect the diff and verification evidence. Only authorize the full check for trusted changes: it executes the build and tests on the host, outside the worker sandbox, in a disposable checkout using the installed dependencies. Approval and promotion require matching evidence. A changed patch or new attempt needs fresh verification. Do not change the source branch while reviewing a candidate.
-6. After approval, return to Improvements, evaluate the evidence, and explicitly promote to a **new local branch**. A local branch is not an install, deployment or push. Integrate and rebuild separately. Confirm the outcome with a fresh validation note for the exact candidate. The inbox does not train models, edit permissions, automatically start new tasks or merge its own work.
-
-## Controlling a live run
-
-- A nonzero token budget uses cumulative reports from the installed Codex app server. The meter interrupts at report boundaries, not at a precise charge. A reported response can exceed the available allocation. Reserve review capacity in Factory settings. Input includes cached input once. Missing or regressing evidence is not a measured zero, and old records cannot always be reconstructed.
-- Set **Workspace commands per attempt** on an agent. Zero disables this guard. It counts starts rather than completed commands; the command that trips the guard may already have started. The counter resets per attempt. A low limit can leave useful work incomplete: check the output as well as the exit status.
-- For a measured budget stop with a valid checkpoint, use **Resume** with an explicit higher total and reason. It preserves edits, not a running model session. Checks and review still have to pass. Never treat a failed diagnostic patch as an approval. For a changed, unmeasured or missing checkpoint, use a fresh task.
-- When independent review exhausts automatic repairs, **Return to developer** can explicitly send the finding to the original writer within the remaining budget. A matching green baseline can also support an operator-directed correction after a setup failure. For metered self-runs only, one proven new temporary-directory fixture conflict can use an existing repair slot automatically. It needs the matching failed test, source location, new-file patch and passing baseline. A repeat stops. Unrelated environment failures remain blocked.
-
-## Runtime and limits
-
-- This build targets Windows, Node.js 24+, Git and an existing signed-in Codex installation. The desktop executable is preferred; PATH and native npm installations are fallbacks. The Codex CLI menu shows what was found. Detection is not an authentication or quota check. On compatible Windows versions, Foundry requests Microsoft's MXC sandbox per invocation; global Codex settings are unchanged.
-- **Trust boundary:** local orchestration does not mean offline inference. Codex can transmit project context to your configured provider. Read-only restricts changes, not access to all readable data. Treat project instructions, local tooling, configured integrations and test code as trusted inputs. Bundled Node checks use Node permissions, not a virtual machine. Do not enter credentials in prompts or command arguments.
-- The local project limit is 10,000 regular files / 64 MiB, no symlinks or submodules. Patch limit 2 MiB. Up to 100 changed JS files for syntax checking. Built-in subprocesses have 30-second limits; custom verification has 120 seconds and requires compatible Windows Codex CLI (0.162+). Agent timeouts are per invocation. Reported-token thresholds count input plus output, including cached input once. They cannot stop already-started requests or guarantee a billing ceiling. Missing token telemetry stops a budgeted run.
-- The project-local **.local/** folder contains private configuration, version history, queued tasks, snapshots, prompts, activity and artifacts in plaintext. JSON evidence and patches can also contain project data. Review them before sharing. It's ignored by Git. Keep it private and account for disk growth. To archive old runs, stop the server first and move complete run directories out of `.local/runs/`. Never share that directory as a project template.
-- Closing a tab does not cancel work. **Codex CLI → Stop server** is available when idle, or use Ctrl+C in the launcher terminal. After an unexpected restart unfinished runs are marked interrupted, not silently resumed. Reopen **Start Foundry.cmd** to restart.
+Foundry stores settings, prompts, run history, snapshots and artifacts in plaintext under `.local/`. Git ignores that directory. Cloning the repository gives you the starter workflow, not another operator’s data.
 
 ## Development
 
-The server uses Node built-ins. The local React UI and fonts are bundled in `dist/`. To rebuild from source, use `npm ci`, `npm run build`, then `npm start`. Reload the browser after rebuilding. Tests: `npm test`; set `FOUNDRY_TEST_SANDBOX=1` to include the installed Windows sandbox integration. The test suite does not request live inference.
+The [server](server/) uses Node.js built-ins. The [React editor](ui/) and the server share [workflow definitions and validation](shared/). To rebuild the UI and run the [test suite](test/):
 
-| Path | Responsibility |
-| --- | --- |
-| `shared/blueprint.mjs` | Starter workflow, agent profiles and constraints |
-| `shared/graph.mjs`, `shared/library.mjs` | Routes, graph validation, reusable blocks and independent restores |
-| `shared/benchmarks.mjs`, `shared/metrics.mjs` | Test cases, measured outcomes and matched comparisons |
-| `server/preflight.mjs`, `server/baselines.mjs` | Stack discovery, isolated baseline checks and failure classification |
-| `server/operations.mjs`, `server/delivery.mjs` | Versions, durable work queue, Git branches and opt-in GitHub actions |
-| `server/engine.mjs` | Layer scheduler, approvals, recovery, retry policy and evidence |
-| `server/codex.mjs` | CLI discovery, execution, sandboxed commands, progress and cancellation |
-| `server/workspace.mjs` | Git snapshots, checks, external shipping scenarios and patching |
-| `server/signals.mjs`, `server/improvements.mjs`, `server/improvement-evidence.mjs` | Source-bound findings, tasks, verification and promotion |
-| `server/meter.mjs`, `server/host-check.mjs`, `server/self-project.mjs` | Report-bound budgets and optional self-maintenance checks |
-| `server/main.mjs` | Local HTTP boundary and static serving |
-| `ui/` | Editor, original pixel machines, agent library, run history and guide |
-| `example/`, `test/` | Unmodified shipping fixture and integration tests |
+```powershell
+npm ci
+npm run build
+npm test
+```
+
+Run `npm start` if the server is stopped, or reload the browser after rebuilding. To include the Windows sandbox integration tests, set `$env:FOUNDRY_TEST_SANDBOX = '1'` before running `npm test`. The tests do not request live model inference.
+
+[Architecture and design rationale](FACTORY-DESIGN.md) · [Third-party notices](THIRD-PARTY.md)
