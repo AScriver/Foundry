@@ -15,7 +15,16 @@ function account(total, step) {
   else total.tokens = (total.tokens ?? 0) + usage.input_tokens + usage.output_tokens;
 }
 
-export function workforce({ factory, agents, run }) {
+function approvalWait(run) {
+  if (run.status === 'waiting' && run.gate) {
+    const since = run.results?.[run.gate]?.waitingSince;
+    return { waiting: true, since: Number.isFinite(Date.parse(since)) ? since : null };
+  }
+  const waitMs = run.decisions?.at(-1)?.waitMs;
+  return Number.isFinite(waitMs) && waitMs >= 0 ? { waiting: false, waitMs } : null;
+}
+
+export function workforce({ factory, agents, run, queueItems = [] }) {
   if (run) {
     factory = run.factory;
     agents = run.agents;
@@ -67,7 +76,16 @@ export function workforce({ factory, agents, run }) {
   const limit = (live ? run.budgetLimit ?? factory.tokenBudget : factory.tokenBudget) || null;
   const balance = limit && usage.tokens != null && !usage.partial && !usage.pending
     ? limit - usage.tokens : null;
+  const steps = assignments + unassigned;
+  const compareTokens = live && usage.tokens > 0 && !usage.partial && !usage.pending;
+  for (const lane of lanes.values()) {
+    lane.share = !live ? lane.tasks.length / steps
+      : compareTokens && lane.agent && lane.usage.tokens != null ? lane.usage.tokens / usage.tokens : null;
+  }
   return {
+    steps,
+    queueEntries: !run && factory.id ? queueItems.filter(item => item.factoryId === factory.id).length : null,
+    approval: live ? approvalWait(run) : null,
     lanes: [...lanes.values()], profiles: lanes.size - Number(lanes.has(null)),
     assignments, unassigned, limit, reserve: factory.reviewReserve ?? 0,
     usage, balance, live, simulated: run?.mode === 'preview',

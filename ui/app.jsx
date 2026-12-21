@@ -811,6 +811,7 @@ function App() {
             )}
           </section>
           <Floor
+            queueItems={state.queue.items}
             cli={cli}
             key={run?.id || f.id}
             factory={f}

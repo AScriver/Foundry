@@ -7,7 +7,7 @@ import { Workforce } from './workforce';
 
 const actions = { wiring: 'Wiring', factory: 'Factory settings', node: 'Edit node' };
 
-export function Health({ health, factory, agents, cli, run, open, wiring }) {
+export function Health({ health, factory, agents, cli, run, queueItems, open, wiring }) {
   const [visible, setVisible] = useState(false);
   const [view, setView] = useState('overview');
   function follow(action) {
@@ -75,7 +75,7 @@ export function Health({ health, factory, agents, cli, run, open, wiring }) {
               factory={run ? run.factory : factory} run={run} cli={run ? null : cli}
               settings={() => follow({ kind: 'factory' })} />
           </div>
-          {view === 'workforce' && <Workforce factory={factory} agents={agents} run={run} follow={follow} />}
+          {view === 'workforce' && <Workforce factory={factory} agents={agents} run={run} queueItems={queueItems} follow={follow} />}
         </Dialog>, document.body
       )}
     </>

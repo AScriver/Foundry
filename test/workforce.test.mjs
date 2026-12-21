@@ -134,3 +134,59 @@ test('previews expose simulated statuses but no measurements', () => {
   assert.equal(plan.usage.tokens, null);
   assert.equal(plan.balance, null);
 });
+
+test('design and preview compare all agent steps including unresolved assignments', () => {
+  const snapshot = { factory, agents: [agents[0]] };
+  for (const plan of [workforce(snapshot), workforce({ run: { ...snapshot, mode: 'preview' } })]) {
+    assert.equal(plan.steps, 3);
+    assert.deepEqual(plan.lanes.map(lane => lane.share), [2 / 3, 1 / 3]);
+  }
+});
+
+test('live shares use reported tokens, not budget or step count, and omit unknown lanes', () => {
+  const shares = run => workforce({ run }).lanes.map(lane => lane.share);
+  const results = { build: measured(2), review: measured(6) };
+  assert.deepEqual(shares(live(results, { status: 'completed' })), [0.3, 0.7]);
+  assert.deepEqual(shares(live(results, { agents: [agents[0]] })), [0.3, null]);
+  assert.deepEqual(shares(live({ build: measured(2) })), [1, null]);
+  const zero = { status: 'completed', usage: { input_tokens: 0, output_tokens: 0 } };
+  assert.deepEqual(shares(live({ build: zero, review: measured(1) })), [0, 1]);
+  for (const run of [
+    live({ build: zero }),
+    live({}),
+    live(results, { usagePartial: true }),
+    live({ ...results, polish: { status: 'failed' } }),
+    live({ ...results, polish: { ...measured(1), meterPending: true } }),
+    live({ ...results, polish: { ...measured(1), usagePartial: true } }),
+  ]) assert.deepEqual(shares(run), [null, null]);
+});
+
+test('only design counts queue entries by factory ID across revisions', () => {
+  const design = { ...factory, id: 'f', name: 'Example' };
+  const queueItems = [
+    { factoryId: 'f', revision: 1 }, { factoryId: 'f', revision: 2 },
+    { factoryId: 'other', name: 'Example' }, { name: 'Example' },
+  ];
+  assert.equal(workforce({ factory: design, agents, queueItems }).queueEntries, 2);
+  assert.equal(workforce({ factory: design, agents }).queueEntries, 0);
+  assert.equal(workforce({ factory, agents, queueItems }).queueEntries, null);
+  for (const mode of ['live', 'preview']) {
+    assert.equal(workforce({ run: live({}, { factory: design, mode }), queueItems }).queueEntries, null);
+  }
+});
+
+test('current gate takes precedence; otherwise only the latest live decision supplies a wait', () => {
+  const since = '2026-12-01T12:00:00Z';
+  const run = live({ review: { waitingSince: since } }, {
+    status: 'waiting', gate: 'review', decisions: [{ waitMs: 5000 }, { waitMs: 0 }],
+  });
+  assert.deepEqual(workforce({ run }).approval, { waiting: true, since });
+  assert.equal(workforce({ run: { ...run, mode: 'preview' } }).approval, null);
+  run.results = {};
+  assert.deepEqual(workforce({ run }).approval, { waiting: true, since: null });
+  run.status = 'completed';
+  assert.deepEqual(workforce({ run }).approval, { waiting: false, waitMs: 0 });
+  run.decisions.push({});
+  assert.equal(workforce({ run }).approval, null);
+  assert.equal(workforce({ run: live({}) }).approval, null);
+});
