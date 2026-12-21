@@ -2,6 +2,7 @@ import { ancestorIds, graphIssues } from './graph.mjs';
 import { normalizeScope, inScope } from './scope.mjs';
 import { validateVerification } from './verification.mjs';
 import { validateGuards } from './source-guard.mjs';
+import { bindProject } from './project-binding.mjs';
 
 export function verifiedPatch(result, patchId, sourceRevision) {
   return result?.passed === true && result.built === true && result.skipped === 0 &&
@@ -232,13 +233,27 @@ export const defaultConfig = () => structuredClone({ revision: 1, agents: starte
 export const quickCoverage = 'Quick checks do not establish full coverage: hard-link fixtures need filesystem permissions, opt-in Codex sandbox tests need FOUNDRY_TEST_SANDBOX=1, and no UI build or browser QA runs. Full verification builds and requires the default suite with zero skips. Browser QA is separate.';
 
 
+// Routing topology is reusable; paths and assertions are not. Keep an
+// editable placeholder, never an executable rule for the wrong project.
+export function resetProjectRules(factory) {
+  for (const node of allNodes(factory)) {
+    if (node.type === 'scenario') {
+      node.assertions = [{ operator: 'exists', path: 'README.md' }];
+    } else if (node.type === 'condition' && node.target !== 'docs') {
+      Object.assign(node, { target: 'file', operator: 'exists', path: 'README.md' });
+      delete node.value;
+    } else continue;
+    node.needsProjectRule = true;
+  }
+}
+
 export function setWorkspace(draft, source, ref) {
-  const f = structuredClone(draft);
-  const oldSource = f.source;
-  if (oldSource !== source || !source) {
-    delete f.scope;
-    delete f.verification;
-    delete f.guards;
+  const oldSource = draft.source;
+  const f = oldSource === source ? structuredClone(draft) : bindProject(draft, { source });
+  if (oldSource !== source) {
+    delete f.projectId;
+    delete f.projectName;
+    resetProjectRules(f);
   }
   f.source = source;
   f.ref = source ? ref.trim() : '';
@@ -254,7 +269,7 @@ export function setWorkspace(draft, source, ref) {
   if (first.criteria === bundled.criteria) first.criteria = '';
   for (const n of allNodes(f)) {
     if (n.type !== 'check') continue;
-    const wasSample = !oldSource && n.checks.includes('scenario');
+    const wasSample = !oldSource && byId(allNodes(draft), n.id).checks.includes('scenario');
     // Never assume a Git project uses the bundled example's JS/Node stack.
     n.checks = n.checks.filter((c) => c !== 'scenario' && !(wasSample && ['syntax', 'tests'].includes(c)));
     if (!n.checks.length) n.checks = ['changes'];
@@ -404,7 +419,7 @@ export function validText(value, label, limit = 80, required = true) {
     label + ' must be ' + (required ? '1' : '0') + '–' + limit + ' characters.',
   );
 }
-function unique(list, kind, max) {
+export function unique(list, kind, max) {
   ensure(Array.isArray(list) && list.length <= max, 'Limit: ' + max + ' ' + kind + '.');
   const ids = new Set();
   for (const it of list) {
@@ -533,7 +548,7 @@ export function validateProjectOptions(f) {
   }
 }
 
-function validateFactoryOptions(f) {
+export function validateFactoryOptions(f) {
   validateProjectOptions(f);
   if (f.ref !== undefined) {
     validText(f.ref, 'Git reference', 256, false);
@@ -572,7 +587,7 @@ function validateFactoryOptions(f) {
   if (f.requireApproval !== undefined)
     ensure(typeof f.requireApproval === 'boolean', 'Choose whether approval is mandatory.');
   if (f.lessons !== undefined) {
-    ensure(Array.isArray(f.lessons) && f.lessons.length <= 12, 'Keep up to 12 lessons in this factory.');
+    ensure(Array.isArray(f.lessons) && f.lessons.length <= 12, 'Keep up to 12 lessons.');
     f.lessons.forEach((entry) => validText(entry, 'Lesson', 1800));
   }
 }
@@ -717,6 +732,8 @@ export function validateConfig(config) {
 }
 export function validateStart(factory, brief, criteria, agents) {
   validateProjectOptions(factory);
+  const unresolved = allNodes(factory).find(node => node.needsProjectRule);
+  ensure(!unresolved, 'Configure and save the rule for “' + unresolved?.name + '” on this project before running.');
   if (factory.verification) {
     const nodes = allNodes(factory);
     const last = nodes.findLastIndex(n => n.type === 'agent' && byId(agents, n.agentId)?.access === 'workspace-write');

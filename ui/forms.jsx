@@ -1,5 +1,8 @@
 import { useMemo, useState } from 'react';
 import { ProjectSettings } from './project-settings.jsx';
+import { ProfileFacts, Source } from './projects.jsx';
+import { projectFields } from '../shared/project-binding.mjs';
+import { switchProject } from '../shared/projects.mjs';
 import {
   ArrowUp,
   ArrowDown,
@@ -39,7 +42,6 @@ import {
   checks,
   example,
   configureFoundry,
-  setWorkspace,
   quickCoverage,
   starterAgents,
   byId,
@@ -85,6 +87,7 @@ export function AgentForm({ config, agent, fork, save, close }) {
         },
   );
   const usage = config.factories.filter((f) => allNodes(f).some((n) => n.agentId === a.id));
+  const parked = (config.bindings || []).filter(b => b.nodes.some(n => n.agentId === a.id));
   async function submit() {
     if (agentNameExists(config.agents, a)) throw new Error('An agent with that name already exists.');
     const next = copy(config);
@@ -105,7 +108,7 @@ export function AgentForm({ config, agent, fork, save, close }) {
       onSave={submit}
       saveLabel={editing ? 'Save changes' : 'Create agent'}
       onDelete={
-        editing && !usage.length
+        editing && !usage.length && !parked.length
           ? () => save({ ...config, agents: config.agents.filter((o) => o.id !== a.id) })
           : null
       }
@@ -179,6 +182,8 @@ export function AgentForm({ config, agent, fork, save, close }) {
           removing it.
         </Info>
       )}
+      {!!parked.length && <Info>This agent is also assigned in {parked.length} saved workflow
+        {parked.length === 1 ? '' : 's'}. Changes apply when switching back.</Info>}
     </Dialog>
   );
 }
@@ -233,6 +238,9 @@ function appliedChecks(updated) {
   }
   return draft;
 }
+function workspaceKey(factory) {
+  return factory.projectId ? 'profile:' + factory.projectId : factory.source ? 'git' : 'sample';
+}
 export function FactoryForm({ config, factory, close, save, create }) {
   // A draft copied from another factory must not preview its repair history.
   const [factoryId] = useState(() => create ? uid() : factory.id);
@@ -242,55 +250,82 @@ export function FactoryForm({ config, factory, close, save, create }) {
   const repairs = draft.repair !== false && (draft.maxRepairs ?? 1) > 0;
   const adaptive = repairs && draft.repairMode !== 'direct';
   const resetting = !create && draft.repairMemoryId !== factory.repairMemoryId;
-  const [source, setSource] = useState(draft.source);
-  const [ref, setRef] = useState(draft.ref || '');
-  const [project, setProject] = useState(!!draft.source);
+  const [workspace, setWorkspace] = useState(() => workspaceKey(draft));
+  const [local, setLocal] = useState(() => workspace === 'git' ? projectFields(draft) : { source: '', ref: '' });
+  const [self, setSelf] = useState(null);
+  const custom = workspace === 'git';
+  const project = workspace !== 'sample';
   const [recommendation, setRecommendation] = useState(null);
   const [settingUp, setSettingUp] = useState(false);
   const [setupError, setSetupError] = useState('');
+  function selectWorkspace(key) {
+    setWorkspace(key);
+    setRecommendation(null);
+    setSetupError('');
+    setSelf(null);
+    setLocal({ source: '', ref: '' });
+  }
   async function useFoundry() {
     setSettingUp(true);
     setSetupError('');
     try {
       const target = await api('self-project', { factoryId: create ? undefined : factory.id });
-      setDraft(configureFoundry(view, target));
-      setSource(target.source);
-      setRef(target.ref);
-      setProject(true);
-      setRecommendation(null);
+      const reuse = view?.projectId && view.fullVerification && view.source === target.source && view.ref === target.ref;
+      selectWorkspace(reuse ? workspace : 'git');
+      if (!reuse) setLocal({ source: target.source, ref: target.ref, fullVerification: true });
+      setSelf(target);
     } catch (error) {
       setSetupError(error.message);
     } finally {
       setSettingUp(false);
     }
   }
-  const view = useMemo(() => {
-    const f = setWorkspace(draft, project ? source.trim() : '', ref);
-    f.id = factoryId;
-    if (recommendation && recommendation.source === f.source && (recommendation.ref || '') === (f.ref || '') &&
-        JSON.stringify(recommendation.scope) === JSON.stringify(f.scope))
-      f.layers = copy(recommendation.layers);
-    return f;
-  }, [draft, source, ref, project, recommendation, factoryId]);
+  // Always project from the original binding. Browsing destinations must not
+  // park settings for a project the operator never actually saves.
+  const { next, view, problem } = useMemo(() => {
+    if (custom && !local.source.trim()) return {};
+    try {
+      const base = copy(config);
+      const original = { ...copy(draft), id: factoryId };
+      if (create) {
+        if (template !== 'current') bindStarterProfiles(base, original);
+        base.factories.push(original);
+      } else base.factories = base.factories.map(f => f.id === factoryId ? original : f);
+      const target = custom ? { source: local.source.trim(), ref: (local.ref || '').trim() }
+        : workspace === 'sample' ? '' : workspace.slice('profile:'.length);
+      const next = switchProject(base, factoryId, target);
+      const view = byId(next.factories, factoryId);
+      if (custom) Object.assign(view, local, target);
+      if (self) Object.assign(view, configureFoundry(view, self));
+      if (view.fullVerification || view.verification) view.requireApproval = true;
+      // Adopt only checks; a regenerated starter role can have a new ID.
+      if (recommendation) {
+        const proposed = allNodes(recommendation);
+        for (const node of allNodes(view)) {
+          if (node.type !== 'check') continue;
+          const { name, checks, argv } = byId(proposed, node.id);
+          Object.assign(node, { name, checks });
+          if (checks.includes('command')) node.argv = argv;
+          else delete node.argv;
+        }
+      }
+      return { next, view };
+    } catch (error) {
+      return { problem: error.message };
+    }
+  }, [config, factoryId, create, template, draft, workspace, custom, local, self, recommendation]);
   function changeTemplate(key) {
     const next = templateFor(key, factory);
     setTemplate(key);
     setDraft(next);
-    setSource(next.source);
-    setRef(next.ref || '');
-    setProject(!!next.source);
-    setRecommendation(null);
+    selectWorkspace(workspaceKey(next));
+    if (workspaceKey(next) === 'git') setLocal(projectFields(next));
   }
   function submit() {
-    const next = copy(config);
+    if (!view) throw new Error(problem || 'Enter an absolute local repository path.');
     const f = { ...copy(view), name: name.trim() };
-    if (project && !f.source) throw new Error('Enter an absolute local repository path.');
-    if (create) {
-      if (template !== 'current') bindStarterProfiles(next, f);
-      next.factories.push(f);
-    } else next.factories = next.factories.map(item => item.id === f.id ? f : item);
     if (agentNameExists(next.factories, f)) throw new Error('That factory name is in use.');
-    return save(next, f.id);
+    return save({ ...next, factories: next.factories.map(item => item.id === f.id ? f : item) }, f.id);
   }
   function remove() {
     const factories = config.factories.filter((f) => f.id !== factory.id);
@@ -301,6 +336,7 @@ export function FactoryForm({ config, factory, close, save, create }) {
       title={create ? 'New factory' : 'Factory settings'}
       close={close}
       onSave={submit}
+      disabled={settingUp || !!problem}
       saveLabel={create ? 'Create factory' : 'Save changes'}
       wide
       onDelete={!create && config.factories.length > 1 ? remove : null}
@@ -323,7 +359,7 @@ export function FactoryForm({ config, factory, close, save, create }) {
         </Field>
         {create && (
           <Field label="Starting point">
-            <select value={template} onChange={(e) => changeTemplate(e.target.value)}>
+            <select value={template} disabled={settingUp} onChange={(e) => changeTemplate(e.target.value)}>
               <option value="standard">Feature delivery · 6 layers</option>
               <option value="routed">Routed delivery · Docs or code</option>
               <option value="assessment">Read-only project assessment</option>
@@ -334,17 +370,27 @@ export function FactoryForm({ config, factory, close, save, create }) {
         )}
       </div>
       <Field label="Workspace source">
-        <select
-          value={project ? 'git' : 'sample'}
-          onChange={(e) => {
-            setProject(e.target.value === 'git');
-            setRecommendation(null);
-          }}
-        >
+        <select value={workspace} disabled={settingUp} onChange={(e) => selectWorkspace(e.target.value)}>
           <option value="sample">Shipping calculator · Bundled example</option>
           <option value="git">Local Git project · Committed files</option>
+          {!!config.projects?.length && (
+            <optgroup label="Saved projects">
+              {config.projects.map(p => <option key={p.id} value={'profile:' + p.id}>{p.name}</option>)}
+            </optgroup>
+          )}
         </select>
       </Field>
+      {view?.projectId && (
+        <Info>
+          <b>{view.projectName}</b> · Edit shared settings in Projects.
+          <Source project={view} />
+          <ProfileFacts project={view} />
+        </Info>
+      )}
+      {(workspace !== workspaceKey(draft) || custom) && (
+        <small>On first use, tasks, custom prompts and checks reset. Returning to a project restores compatible
+          settings. Scan the destination before running.</small>
+      )}
       <details>
         <summary>Optional · Maintain Foundry itself</summary>
         <small>For other projects use Local Git project and Scan project. This shortcut selects this installation and replaces check suites with Foundry checks.</small>
@@ -352,19 +398,21 @@ export function FactoryForm({ config, factory, close, save, create }) {
           {settingUp ? 'Preparing worktree…' : 'Use this Foundry'}
         </button>
       </details>
-      {setupError && <Problem message={setupError} />}
-      {project && draft.fullVerification && source.trim() !== draft.source &&
-        <Info>This profile still runs Foundry checks. For a different repository, start with New factory → Routed delivery and scan the project. Changing only the path does not replace checks.</Info>}
-      {project ? (
+      <Problem message={setupError || problem} />
+      {custom && (
         <>
           <div className="cols factory-source">
             <Field label="Absolute repository path">
               <input
                 required
-                value={source}
+                value={local.source}
                 maxLength={1024}
                 onChange={(e) => {
-                  setSource(e.target.value);
+                  const source = e.target.value;
+                  if (source.trim() !== local.source.trim()) {
+                    setSelf(null);
+                    setLocal({ source, ref: self ? '' : local.ref });
+                  } else setLocal({ ...local, source });
                   setRecommendation(null);
                 }}
                 placeholder="C:\Code\my-project"
@@ -372,10 +420,11 @@ export function FactoryForm({ config, factory, close, save, create }) {
             </Field>
             <Field label="Branch, tag or commit">
               <input
-                value={ref}
+                value={local.ref || ''}
+                readOnly={!!self}
                 maxLength={256}
                 onChange={(e) => {
-                  setRef(e.target.value);
+                  setLocal({ ...local, ref: e.target.value });
                   setRecommendation(null);
                 }}
                 placeholder="HEAD"
@@ -383,26 +432,21 @@ export function FactoryForm({ config, factory, close, save, create }) {
             </Field>
           </div>
           <small>
-            Only trusted local projects. The run gets committed files, not uncommitted edits, installed
-            dependencies or remote credentials.
+            Saving creates a separate project profile. Use a trusted local Git root. Runs use committed files,
+            not uncommitted edits, installed dependencies or remote credentials.
           </small>
-          {!view.fullVerification && source.trim() && <ProjectSettings
+          {view && !view.fullVerification && <ProjectSettings
             factory={view} onChange={updated => {
-              setDraft(updated);
+              setLocal({ ...projectFields(updated), source: local.source, ref: local.ref });
               setRecommendation(null);
             }} />}
-          {!draft.source && !recommendation && allNodes(draft).some((n) => n.checks?.includes('scenario')) && (
-            <Info>
-              Example-only tests and the shipping task are removed. Start with patch integrity and scan for checks
-              that match this repository.
-            </Info>
-          )}
         </>
-      ) : (
+      )}
+      {!project && (
         <small>Each run starts from a clean copy of the bundled JavaScript shipping calculator.</small>
       )}
-      {(!project || view.source) && (
-        <Preflight factory={view} onApply={async (updated) => setRecommendation(appliedChecks(updated))} />
+      {view && (
+        <Preflight key={workspace} factory={view} onApply={async (updated) => setRecommendation(appliedChecks(updated))} />
       )}
       {!!recommendation && (
         <small className="lib-success">
@@ -483,21 +527,23 @@ export function FactoryForm({ config, factory, close, save, create }) {
         </div>
       )}
       <Toggle
-          value={!!view.fullVerification || !!view.verification || !!draft.requireApproval}
-          set={(requireApproval) => setDraft({ ...draft, requireApproval: !!view.verification || !!view.fullVerification || requireApproval })}
+          value={!!view?.fullVerification || !!view?.verification || !!draft.requireApproval}
+          set={(requireApproval) => setDraft({ ...draft, requireApproval: !!view?.verification || !!view?.fullVerification || requireApproval })}
         label="Require human approval before delivery"
         hint="Stops delivery unless an approval gate has cleared the final changes. Add a gate in the designer."
       />
-      {project && (
+      {custom && !self && view && !local.verification && !local.scope && !local.guards && (
         <Toggle
-          value={!!draft.fullVerification}
-          set={(fullVerification) => setDraft({ ...draft, fullVerification,
-            requireApproval: fullVerification || !!draft.requireApproval })}
+          value={!!local.fullVerification}
+          set={(fullVerification) => {
+            setLocal({ ...local, fullVerification });
+            setRecommendation(null);
+          }}
           label="Require full Foundry verification"
           hint="Only for this Foundry’s linked worktree. Requires a final approval gate and explicit host execution consent."
         />
       )}
-      {view.fullVerification && <Info>{quickCoverage}</Info>}
+      {view?.fullVerification && <Info>{quickCoverage}</Info>}
       {!create && config.factories.length > 1 && <small>Removing this factory keeps its run history.</small>}
     </Dialog>
   );
@@ -791,7 +837,9 @@ function library(config, factory) {
       { type: 'agent', agentId: agent.id, instructions: '', review: false },
     );
   for (const f of config.factories) {
+    if (f.projectId !== factory.projectId || f.source !== factory.source) continue;
     for (const n of allNodes(f)) {
+      if (n.needsProjectRule) continue;
       if (n.type === 'condition' && n.target === 'changes')
         add('Reuse', n.name, GitBranch, 'Copy changed paths from ' + f.name + '.', {
           type: 'condition', target: 'changes', operator: 'changed', path: n.path, previewBranch: n.previewBranch,
@@ -1276,6 +1324,7 @@ export function NodeForm({ config, factory, close, save, node, layerId }) {
   function editedFactory(remove = false) {
     const f = copy(factory);
     const saved = copy(n);
+    delete saved.needsProjectRule;
     saved.name = saved.name.trim();
     if (saved.type === 'check') {
       if (saved.checks.includes('command'))
@@ -1358,6 +1407,8 @@ export function NodeForm({ config, factory, close, save, node, layerId }) {
         ) : null
       }
     >
+      {n.needsProjectRule && <Info>Set this rule for the current project before running.
+        The previous project’s rule was saved separately.</Info>}
       {n.type === 'output' && !node && (
         <Info>This preset updates the final output. It won’t add a second delivery node.</Info>
       )}
@@ -1669,7 +1720,7 @@ export function RunForm({
       <div className="note row">
         <FolderGit2 />
         {factory.source
-          ? factory.source + ' · ' + (factory.ref || 'HEAD')
+          ? [factory.projectName, factory.source, factory.ref || 'HEAD'].filter(Boolean).join(' · ')
           : 'Shipping calculator · Bundled example'}
       </div>
       {preview ? (

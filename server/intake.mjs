@@ -107,6 +107,7 @@ async function handoff(queue, item) {
       prior.factory.id === item.task.factoryId &&
       prior.revision === item.task.revision &&
       prior.factory.source === factory.source &&
+      prior.factory.projectId === factory.projectId &&
       isDeepStrictEqual(prior.factory.scope, factory.scope) &&
       prior.checkout &&
       prior.checkout === item.snapshot.checkout &&

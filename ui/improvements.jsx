@@ -191,6 +191,7 @@ function Finding({ item, config, select, submit, busy, running }) {
   const targets = config.factories.filter(
     (f) =>
       f.source &&
+      (!item.projectId || item.projectId === f.projectId) &&
       f.requireApproval &&
       (project ? !f.fullVerification && f.source === item.source && f.ref === item.ref &&
         JSON.stringify(normalizeScope(f.scope)) === JSON.stringify(normalizeScope(item.gitScope)) : f.fullVerification),

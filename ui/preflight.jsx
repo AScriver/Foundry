@@ -24,7 +24,7 @@ export function Preflight({ factory, onApply, onResult, applyLabel = 'Use sugges
   const signature = JSON.stringify([
     factory.id, factory.learnRepairs, factory.repairMemoryId,
     factory.repairMode, factory.repair, factory.maxRepairs,
-    factory.source,
+    factory.projectId, factory.source,
     factory.ref,
     factory.scope, repairWorkflow(factory),
     allNodes(factory).filter(n => n.type === 'check').map(n => n.name),

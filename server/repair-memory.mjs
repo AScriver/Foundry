@@ -18,7 +18,7 @@ function namespace({ factory, agents, checkout, sourceRevision }) {
   const roles = (agents || []).filter(agent => assigned.has(agent.id));
   if (roles.length !== assigned.size) return;
   return fingerprint([
-    factory.source ? ['git', checkout, factory.ref || 'HEAD', normalizeScope(factory.scope)] : ['starter-v1'],
+    factory.source ? ['git', factory.projectId, checkout, factory.ref || 'HEAD', normalizeScope(factory.scope)] : ['starter-v1'],
     factory.id, factory.repairMemoryId, repairWorkflow(factory),
     roles.sort((a, b) => a.id.localeCompare(b.id)).map(a =>
       [a.id, a.access, a.model, a.effort, a.prompt, a.maxCommands ?? 0]),

@@ -184,6 +184,8 @@ export function summarizeRun(r) {
   return {
     id: r.id,
     factoryId: r.factory.id,
+    projectId: r.factory.projectId,
+    projectName: r.factory.projectName,
     name: r.factory.name,
     revision: r.revision,
     mode: r.mode,
@@ -219,7 +221,7 @@ function rankNodes(runs) {
   for (const run of runs) {
     for (const node of run.nodes) {
       if (node.type === 'gate' || !node.attempts.some((a) => ['completed', 'failed'].includes(a.status))) continue;
-      const key = JSON.stringify([run.factoryId, node.id]);
+      const key = JSON.stringify([run.factoryId, run.projectId, node.id]);
       if (!groups.has(key))
         groups.set(key, {
           key,
@@ -263,7 +265,7 @@ function rankAgentUsage(runs) {
       if (node.type !== 'agent') continue;
       const dispatched = node.attempts.filter((attempt) => !attempt.budgetRejected);
       if (!dispatched.length) continue;
-      const key = JSON.stringify([run.factoryId, node.id]);
+      const key = JSON.stringify([run.factoryId, run.projectId, node.id]);
       if (!groups.has(key))
         groups.set(key, {
           key,

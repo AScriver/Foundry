@@ -9,6 +9,7 @@ import { Operations, userTask } from '../server/operations.mjs';
 import { byId, allNodes, validateConfig, validateStart } from '../shared/blueprint.mjs';
 import { edgesFor } from '../shared/graph.mjs';
 import { forkVersion, saveBlock, insertBlock } from '../shared/library.mjs';
+import { putProject } from '../shared/projects.mjs';
 
 async function fixture(t, resolve) {
   const base = await realpath(tmpdir()),
@@ -239,13 +240,13 @@ test('live comparisons bind each trusted baseline to its saved factory and commi
   const source = join(engine.root, 'project');
   const start = setWorkspace(engine.config.factories[0], source, 'main');
   start.requireApproval = true;
-  const saved = (factory) => ops.saveConfig({ ...engine.config, factories: [factory] }).revision;
-  const normal = saved(start);
-  const left = { ...start, verification: { kind: 'node', project: 'package.json', restore: false, build: false } };
-  const right = { ...left, verification: { ...left.verification, build: true } };
-  const leftVersion = saved(left);
-  const rightVersion = saved(right);
-  saved(start); // A new, unprofiled draft must not replace either frozen snapshot.
+  const normal = ops.saveConfig({ ...engine.config, factories: [start] }).revision;
+  const project = engine.config.projects[0];
+  const saved = settings => ops.saveConfig(putProject(engine.config, { ...project, ...settings }));
+  const verification = { kind: 'node', project: 'package.json', restore: false, build: false };
+  const { revision: leftVersion, factories: [left] } = saved({ verification });
+  const { revision: rightVersion, factories: [right] } = saved({ verification: { ...verification, build: true } });
+  saved({}); // Removing verification must not replace either frozen snapshot.
   const registry = new Baselines();
   const record = (factory, tests, status = 'passed') => registry.remember(factory, {
     revision,

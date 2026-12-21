@@ -17,6 +17,7 @@ import { Improvements } from '../server/improvements.mjs';
 import { Delivery } from '../server/delivery.mjs';
 import { preflight } from '../server/preflight.mjs';
 import { setWorkspace, allNodes, byId, routedTemplate } from '../shared/blueprint.mjs';
+import { putProject, switchProject } from '../shared/projects.mjs';
 
 const product = fileURLToPath(new URL('../', import.meta.url));
 const files = ['bins.mjs', 'bins.test.mjs'];
@@ -98,14 +99,19 @@ async function fixture(t) {
   for (const { id, checks, argv } of scan.updates) Object.assign(byId(allNodes(factory), id), { checks, argv });
   assert(byId(allNodes(factory), 'tests').checks.includes('tests'));
   const other = { ...structuredClone(factory), id: 'different', source: sourceB };
+  const initial = queue.saveConfig({ ...engine.config, factories: [factory, other] });
   const setTarget = (source, options = {}) => {
-    const selected = structuredClone(factory);
-    selected.source = source;
-    if (options.ref) selected.ref = options.ref;
+    const project = initial.projects.find(p => p.source === source);
+    const draft = putProject(engine.config, { ...project, ref: options.ref || project.ref });
+    const next = switchProject(draft, factory.id, project.id);
+    const selected = byId(next.factories, factory.id);
+    const suite = byId(allNodes(selected), 'tests');
+    suite.checks = [...byId(allNodes(factory), 'tests').checks];
+    delete suite.argv;
     if (options.unverified) byId(allNodes(selected), 'tests').checks = ['changes', 'syntax'];
     if (options.command)
       Object.assign(byId(allNodes(selected), 'tests'), { checks: ['changes', 'command'], argv: options.command });
-    const cfg = queue.saveConfig({ ...engine.config, factories: [selected, other] });
+    const cfg = queue.saveConfig(next);
     return byId(cfg.factories, factory.id);
   };
   async function finish(job) {

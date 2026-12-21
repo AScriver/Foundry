@@ -277,7 +277,7 @@ test('live steps wait for the reviewed branch, validate its tip and inherit its 
     const baselineId = baselines.remember(factory, report);
     return (f, sourceRevision) => baselines.resolve({ baselineId, factory: f, sourceRevision });
   }
-  const baseline = await verified(f, original);
+  const baseline = await verified(saved.factories[0], original);
   await assert.rejects(queue.intake({ ...plan, sourceRevision: '1'.repeat(40) }, baseline), /revision/);
   await assert.rejects(queue.intake({ ...plan, baseline: { status: 'passed' } }), /passing baseline/);
   const pending = await queue.intake(plan, baseline);

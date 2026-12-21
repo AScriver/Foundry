@@ -2,6 +2,7 @@ import { useState, useEffect, useCallback, useRef } from 'react';
 import { createRoot } from 'react-dom/client';
 import {
   Workflow,
+  Folders,
   History,
   Bot,
   BookOpen,
@@ -46,9 +47,11 @@ import { Observations } from './observations.jsx';
 import { Cases } from './benchmarks';
 import { Deliver } from './delivery';
 import { Analytics } from './analytics';
+import { Projects } from './projects';
 
 const nav = [
   ['Factories', Workflow],
+  ['Projects', Folders],
   ['Agents', Bot],
   ['Queue', ListTodo],
   ['Run history', History],
@@ -250,7 +253,7 @@ function App() {
     const from = forward ? redo : undo;
     if (!from.length || busy) return;
     safe(async () => {
-      await commit({ ...from.at(-1), revision: config.revision });
+      await commit({ restoreRevision: from.at(-1).revision, revision: config.revision });
       (forward ? setUndo : setRedo)((stack) => [...stack, config]);
       (forward ? setRedo : setUndo)(from.slice(0, -1));
       notify(forward ? 'Redid last change' : 'Undid last change');
@@ -331,12 +334,15 @@ function App() {
       const old = await api('runs/' + runId);
       const factory = byId(config.factories, old.factory.id);
       if (!factory) throw Error('Restore the original factory from Version history first.');
+      if (factory.source !== old.factory.source || (old.factory.projectId && old.factory.projectId !== factory.projectId))
+        throw Error('Switch back to the original project before replaying this task.');
       setFactory(factory.id);
       open({ kind: 'run', factory, prior: { brief: old.brief, criteria: old.criteria } });
     });
   }
   const context = { config, factory: selected, save, close, ...modal };
-  const draft = f.layers.length < 3 || f.layers.some((l) => !l.nodes.length) || graphIssues(f, agents).length > 0;
+  const draft = f.layers.length < 3 || f.layers.some(l => !l.nodes.length || l.nodes.some(n => n.needsProjectRule)) ||
+    graphIssues(f, agents).length > 0;
   const history = state.history.map((r) =>
     r.id === run?.id ? { ...r, status: run.status, finished: run.finished } : r,
   );
@@ -625,7 +631,7 @@ function App() {
             {run ? (
               <>
                 <div className="run-name">
-                  <strong>{f.name}</strong>
+                  <strong>{f.name}{f.projectName && <small className="active-project">{f.projectName} · {f.ref || 'HEAD'}</small>}</strong>
                   <code className={run.mode}>{run.mode}</code>
                 </div>
                 <Status status={run.status} />
@@ -730,8 +736,8 @@ function App() {
               <>
                 <Menu
                   trigger={(toggle, expanded) => (
-                    <button className="factory-name" onClick={toggle} aria-expanded={expanded}>
-                      <strong>{f.name}</strong>
+                    <button className="factory-name" title={f.projectName && f.projectName + ' · ' + f.source} onClick={toggle} aria-expanded={expanded}>
+                      <strong>{f.name}{f.projectName && <small className="active-project">{f.projectName} · {f.ref || 'HEAD'}</small>}</strong>
                       <ChevronDown />
                     </button>
                   )}
@@ -740,7 +746,7 @@ function App() {
                   {config.factories.map((o) => (
                     <button key={o.id} onClick={() => setFactory(o.id)}>
                       <Workflow />
-                      <span>{o.name}</span>
+                      <span>{o.name}{o.projectName && <small> · {o.projectName}</small>}</span>
                       {o.id === f.id && <Check className="good" />}
                     </button>
                   ))}
@@ -778,7 +784,7 @@ function App() {
                   </button>
                   <button onClick={() => open({ kind: 'lessons' })}>
                     <BookMarked />
-                    Factory lessons
+                    {f.projectId ? 'Project lessons' : 'Factory lessons'}
                   </button>
                   <hr />
                   <button onClick={() => open({kind:'intake'})}>
@@ -845,6 +851,8 @@ function App() {
           />
           <Console run={run} factory={f} cli={cli} open={inspect} loaded={loaded} />
         </main>
+      ) : page === 'Projects' ? (
+        <Projects config={config} save={save} select={setFactory} />
       ) : page === 'Agents' ? (
         <Agents config={config} open={open} />
       ) : page === 'Queue' ? (

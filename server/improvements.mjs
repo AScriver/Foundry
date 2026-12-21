@@ -126,7 +126,7 @@ export class Improvements {
     let changed = false;
     for (const record of pending) {
       const run = this.engine.get(record.id);
-      const { id: factoryId, source, ref } = run.factory;
+      const { id: factoryId, source, ref, projectId } = run.factory;
       // The original inbox only supported maintenance of this installation.
       // Preserve its existing evidence and receipts, including older runs that
       // predate fullVerification. Never reinterpret a saved self task as a project edit.
@@ -141,6 +141,7 @@ export class Improvements {
           (i) =>
             i.kind === signal.kind &&
             i.factoryId === factoryId &&
+            i.projectId === projectId &&
             i.scope === scope &&
             (!project || (i.source === source && i.ref === ref && i.checkout === run.checkout &&
               sameScope(i.gitScope, run.factory.scope))),
@@ -152,6 +153,7 @@ export class Improvements {
             id: randomUUID(),
             factoryId,
             factoryName: run.factory.name,
+            ...(projectId && { projectId }),
             scope,
             ...(project ? { source, ref, checkout: run.checkout, gitScope: normalizeScope(run.factory.scope) } : {}),
             evidence: [],
@@ -248,6 +250,7 @@ export class Improvements {
     if (
       run.queuedId !== task.queuedId ||
       run.factory.id !== task.factoryId ||
+      run.factory.projectId !== task.projectId ||
       run.factory.source !== task.source ||
       run.revision !== task.revision ||
       run.sourceRevision !== task.sourceRevision ||
@@ -361,6 +364,7 @@ export class Improvements {
         queuedId: entry.id,
         factoryId,
         factoryName: factory.name,
+        ...(factory.projectId && { projectId: factory.projectId }),
         revision,
         source: factory.source,
         sourceRevision: report.revision,
@@ -380,6 +384,7 @@ export class Improvements {
 
   async checkSource(item, target) {
     const project = item.scope === 'project';
+    ensure(!item.projectId || item.projectId === target.projectId, 'Select the original project profile.');
     if (project)
       ensure(
         item.source === target.source && item.ref === target.ref &&

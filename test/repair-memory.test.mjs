@@ -72,6 +72,7 @@ test('only the matching checkout, workflow, roles, scope, configured ref and res
   assert.doesNotMatch(JSON.stringify(result), /Private|physical-project|revision-|project|instructions/);
   for (const change of [
     r => r.checkout = 'clone-at-the-same-path',
+    r => r.factory.projectId = 'different-profile-at-same-root',
     r => r.factory.scope = ['src/'],
     r => r.factory.ref = 'release',
     r => r.factory.id = 'copy',

@@ -40,12 +40,18 @@ Open the factory name menu and select **New factory**. Choose a starting point:
 | **Feature delivery** | A bug fix or feature can follow one set of checks. |
 | **Routed delivery · Docs or code** | Documentation-only changes need different checks. Both routes still require review and approval. |
 
-1. Choose **Local Git project**. Enter the absolute repository path and a local branch, tag, commit ID or `HEAD`.
+1. Choose a saved project under **Workspace source**, or select **Local Git project** and enter the absolute Git root and a branch, tag, commit ID or `HEAD`. Saving a new root creates a profile.
 2. Select **Scan project**. Review the suggested checks and choose tests that exercise your application. The scan does not run project code or install dependencies.
 3. For changes that need writable build outputs, configure **Project verification** for .NET or Node.js. These optional profiles run trusted code **on your computer, outside the agent sandbox**. You confirm the baseline and reviewed patch separately.
 4. Select **Create factory**. Open **Run factory**, enter a brief and acceptance criteria, then select **Scan project → Run baseline** to test the unchanged commit. A passing baseline is required for live work with a verification profile.
 
 Foundry works in a separate snapshot. Uncommitted edits and untracked files stay in your checkout. Approval does not merge or deploy anything. For an approved patch, **Deliver → Create local branch** creates a new branch without switching your checkout. Opening a draft pull request is a separate, optional GitHub action.
+
+### Reuse a project
+
+Open **Projects → New project** to configure a repository once, then **Attach factory** to connect one or more workflows. The profile shares the Git reference, snapshot scope, architecture rules, verification settings and approved lessons. Each workflow keeps its own task and check commands for that project.
+
+Switch projects in **Factory settings → Workspace source**. On first use, scan the new repository and review the suggested checks. Switching back restores compatible node settings. [How project isolation works](docs/operator-guide.md#project-profiles).
 
 ## Operating a factory
 

@@ -14,6 +14,7 @@ import {
   Layers,
 } from 'lucide-react';
 import { allNodes, byId } from '../shared/blueprint.mjs';
+import { putProject } from '../shared/projects.mjs';
 import { verificationPlan } from '../shared/verification.mjs';
 import { forkVersion, saveBlock, insertBlock } from '../shared/library.mjs';
 import { api, Dialog, Field, Problem, Info, IconButton, stamp, Status } from './common';
@@ -25,6 +26,7 @@ function FrozenSource({ item }) {
   return (
     <div className="queue-source">
       <small>
+        {item.projectName && item.projectName + ' · '}
         {item.source || 'Bundled example'}
         {item.source &&
           ' · ' + (item.ref || 'HEAD') + ' · ' + (item.scope?.join(', ') || 'Entire repository')}
@@ -348,21 +350,24 @@ export function Lessons({ config, factory, save, close, suggestion }) {
   const [items, setItems] = useState(factory.lessons || []),
     [text, set] = useState(suggestion || '');
   const submit = () => {
+    const lessons = [...new Set([...items, text.trim()].filter(Boolean))];
+    if (factory.projectId) return save(putProject(config, { ...byId(config.projects, factory.projectId), lessons }));
     const next = structuredClone(config);
-    byId(next.factories, factory.id).lessons = [...new Set([...items, text.trim()].filter(Boolean))];
+    byId(next.factories, factory.id).lessons = lessons;
     return save(next);
   };
   return (
     <Dialog
-      title="Factory lessons"
-      subtitle={factory.name + ' · Reviewed guidance for future workers'}
+      title={factory.projectId ? 'Project lessons' : 'Factory lessons'}
+      subtitle={(factory.projectName || factory.name) + ' · Reviewed guidance for future workers'}
       close={close}
       onSave={submit}
       saveLabel="Save guidance"
     >
       <Info>
-        Review recommendations before saving. Each saved lesson is included in future agent prompts for this
-        factory, not in active or already queued runs. Keep guidance specific and free of secrets.
+        Review recommendations before saving. Future agent prompts for {factory.projectId
+          ? 'all factories attached to this project' : 'this example factory'} include these lessons.
+        Active and queued runs stay unchanged. Keep secrets out.
       </Info>
       {items.map((v, i) => (
         <div className="row" key={i}>
@@ -387,7 +392,7 @@ export function Lessons({ config, factory, save, close, suggestion }) {
             maxLength={1800}
             value={text}
             onChange={(e) => set(e.target.value)}
-            placeholder="For shipping changes, always check just below and exactly at the threshold."
+            placeholder="For boundary changes, test just below, at and above the threshold."
           />
         </Field>
       ) : (
@@ -425,6 +430,8 @@ function compareFactory(old, latest, snap, config) {
       ? 'Agent profiles changed'
       : '',
     old.source !== latest.source || old.ref !== latest.ref ? 'Source changed' : '',
+    ['projectId','projectName','scope','guards','verification'].some(k => JSON.stringify(old[k]) !== JSON.stringify(latest[k]))
+      ? 'Project profile changed' : '',
   ]
     .filter(Boolean)
     .join(' · ');
@@ -586,6 +593,8 @@ export function Blocks({ config, factory, save, close }) {
           <div>
             <b>{b.name}</b>
             <p>{b.layers.map((l) => l.name).join(' → ')}</p>
+            {b.projectId !== (factory.projectId || '') &&
+              <small>Design only · set up agents, checks and rules again for this project.</small>}
           </div>
           <span className="spacer" />
           <button type="button" onClick={() => safe(() => save(insertBlock(config, factory.id, b.id, before)))}>

@@ -1,5 +1,6 @@
 import { allNodes, byId, ensure, validText } from './blueprint.mjs';
 import { edgesFor } from './graph.mjs';
+import { adoptProject, portableLayers } from './projects.mjs';
 const uid = () => crypto.randomUUID();
 function uniqueName(list, raw) {
   let name = raw.slice(0, 60),
@@ -32,6 +33,7 @@ export function forkVersion(config, snapshot, sourceId) {
   factory.id = uid();
   factory.name = uniqueName(next.factories, source.name + ' · v' + snapshot.revision);
   roles(next, snapshot.agents, allNodes(factory), true);
+  if (factory.source) adoptProject(next, factory, (factory.projectName || source.name) + ' · v' + snapshot.revision);
   next.factories.push(factory);
   return { next, id: factory.id };
 }
@@ -53,7 +55,8 @@ export function saveBlock(config, factory, name, start, end) {
     ...config,
     blocks: [
       ...blocks,
-      { id: uid(), name: uniqueName(blocks, name.trim()), layers, agents, edges, manual: !!factory.edges },
+      { id: uid(), name: uniqueName(blocks, name.trim()), layers, agents, edges, manual: !!factory.edges,
+        projectId: factory.projectId || '' },
     ],
   };
 }
@@ -63,9 +66,11 @@ export function insertBlock(config, factoryId, blockId, before) {
     block = structuredClone(byId(next.blocks, blockId));
   const index = f.layers.findIndex((l) => l.id === before);
   ensure(block && index > 0, 'Pick a block and an insertion point.');
+  const sameProject = block.projectId === (f.projectId || '');
+  if (!sameProject) block.layers = portableLayers(block, next.agents);
   const nodes = block.layers.flatMap((l) => l.nodes),
     ids = new Map(nodes.map((n) => [n.id, uid()]));
-  roles(next, block.agents, nodes);
+  if (sameProject) roles(next, block.agents, nodes);
   for (const n of nodes) {
     n.id = ids.get(n.id);
     delete n.position;

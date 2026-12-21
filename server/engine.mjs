@@ -40,6 +40,7 @@ import { checkGuards, checkGuardPatch } from './source-guard.mjs';
 import { parallelConflicts } from '../shared/parallel-conflicts.mjs';
 import { testDelta } from '../shared/test-delta.mjs';
 import { verifiedPatch, verifiedProfile, verifiedProject } from '../shared/blueprint.mjs';
+import { resolveProjects } from '../shared/projects.mjs';
 import { runUtility } from './nodes.mjs';
 import { writeState as store } from './state-file.mjs';
 
@@ -97,6 +98,7 @@ const badge = (r) => ({
   mode: r.mode,
   factoryId: r.factory.id,
   name: r.factory.name,
+  projectName: r.factory.projectName,
   brief: r.brief,
   ...(r.plan && { plan: r.plan, outcome: r.criteria.slice(0, 240) }),
   started: r.started,
@@ -159,7 +161,8 @@ export class FactoryEngine {
     };
     mkdirSync(join(root, 'runs'), { recursive: true });
     this.configPath = join(root, 'config.json');
-    this.config = existsSync(this.configPath) ? validateConfig(read(this.configPath)) : defaultConfig();
+    const current = existsSync(this.configPath) ? read(this.configPath) : defaultConfig();
+    this.config = validateConfig(current.projects === undefined ? current : resolveProjects(current));
     if (!existsSync(this.configPath)) store(this.configPath, this.config);
     this.history = [];
     this.repairMemory = new RepairMemory();
@@ -194,12 +197,14 @@ export class FactoryEngine {
     }
     this.history.sort((a, b) => (b.resumed || b.started).localeCompare(a.resumed || a.started));
   }
-  save(config) {
+  save(config, restoring = false) {
     ensure(
       this.config.revision === config.revision,
       'Configuration changed in another tab. Reload to pick up the latest changes.',
     );
-    const next = validateConfig(structuredClone({ ...config, revision: this.config.revision + 1 }));
+    const next = validateConfig(config.projects === undefined && this.config.projects === undefined
+      ? structuredClone(config) : resolveProjects(config, restoring ? undefined : this.config));
+    next.revision = this.config.revision + 1;
     store(this.configPath, next);
     this.config = next;
     return next;
@@ -1411,6 +1416,8 @@ class Job {
     if (!output.patch) r.files = r.files.filter((f) => f.kind !== 'patch');
     const report = {
       factory: r.factory.name,
+      projectId: r.factory.projectId,
+      projectName: r.factory.projectName,
       revision: r.revision,
       runId: r.id,
       started: r.started,

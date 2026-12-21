@@ -105,6 +105,8 @@ export function factoryHealth({ factory, agents, cli, run }) {
   const role = (node) => agents?.find(a => a.id === node.agentId);
   const writer = (node) => node.type === 'agent' && role(node)?.access === 'workspace-write';
   add('Wiring', issues.join(' ') || 'Valid graph', { kind: 'wiring' }, !!issues.length);
+  for (const node of nodes.filter(n => n.needsProjectRule))
+    add(node.name, 'Review and save this rule for the selected project before running.', edit(node), true);
   add('Source', factory.source ? 'Local Git · ' + factory.source + ' · ' + (factory.ref || 'HEAD') : 'Bundled example', settings);
   if (factory.scope?.length) add('Snapshot scope', factory.scope.join(' · '), settings);
   if (factory.guards?.length) add('Architecture', factory.guards.length + ' rules on added lines', settings);

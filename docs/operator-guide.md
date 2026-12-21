@@ -6,6 +6,23 @@
 
 A **factory** is the reusable definition. A **run** is one task executed against a particular version of that definition. Edit **Task brief** to change the defaults, or override the brief and acceptance criteria in the run dialog for one job.
 
+### Project profiles
+
+**Projects → New project** saves a named local Git root and reference without starting a run. Use **Attach factory** to select one or several existing factories, or choose the saved project under **Workspace source** when creating a factory. Each factory has one active project at a time. Select **Open** on the project card to see its workflow.
+
+| Setting | Where it applies |
+| --- | --- |
+| Git reference, snapshot scope, architecture rules, optional host verification and approved lessons | All factories attached to the profile. Edit in **Projects → Edit**. |
+| Default task, acceptance criteria, node instructions, agent assignments, checks, commands and file rules | One factory on one project. Switching back restores settings for compatible nodes that still exist. |
+| Layers, connections, repair policy, token budget and approval policy | The factory. A verification requirement also turns on mandatory approval. Removing verification does not turn off approval. |
+| Agent definitions | Shared by every assignment, including saved ones. Duplicate an agent before making a project-specific change to its prompt. |
+
+Switching to a different project for the first time clears task text and custom prompts, assigns starter roles and resets checks to patch integrity. **Scan project** and choose meaningful tests before live work. Configure any nodes marked **Set project rule**; old file rules and text comparisons cannot run on the new project. Cross-project blocks copy the design, not the old commands or prompts. Review manually selected agents and benchmark tasks before reusing them.
+
+Use a new profile for a different root. Separate profiles can point to the same checkout without sharing lessons or learned repairs. **Detach** returns a workflow to the bundled example. Removing an unattached project also removes its saved node settings from the current configuration, not its files, past versions or runs.
+
+Existing Git workflows get separate profiles on upgrade, even at the same path. Share them explicitly if appropriate. Running and queued jobs keep the original settings. Restoring a workflow from a saved version creates private copies of its project and agents. Profile separation is for configuration, not access control: local operators can see all projects.
+
 ### Layers and agents
 
 Use **Manage layers** to change execution order. To move a node between layers, edit its **Layer** field. Dragging the card changes its position on the canvas only.
@@ -42,9 +59,9 @@ Open **Health** to find routes without verification, review or approval. Inspect
 | **Scan project** | Inspects a disposable copy of the selected commit for project files and compatible tools. It does not run project code. |
 | **Run baseline** | Runs the configured suites and commands against that commit before the writer makes changes. |
 | **Workflow checks** | Run on the routes the live task actually takes. Inspect which checks passed, failed or were skipped. |
-| **Verify reviewed patch** | With a project profile, rebuilds a separate copy from the pinned commit and the patch under review. Runs the selected profile before approval. |
+| **Verify reviewed patch** | With host verification enabled, rebuilds a separate copy from the pinned commit and the patch under review. Runs the selected checks before approval. |
 
-A workflow check that repeats a recorded baseline failure blocks delivery without spending a repair attempt on it. A different error in an already failing suite needs investigation. A project profile requires a passing baseline **before** the live run can start.
+A workflow check that repeats a recorded baseline failure blocks delivery without spending a repair attempt on it. A different error in an already failing suite needs investigation. A host verification profile requires a passing baseline **before** the live run can start.
 
 ### Choose checks that prove the requested behavior
 
@@ -55,7 +72,7 @@ A workflow check that repeats a recorded baseline failure blocks delivery withou
 
 Project commands need a compatible Windows Codex CLI (0.162 or later) and run in a read-only sandbox with a 120-second timeout. Built-in checks use 30-second subprocess limits. A successful command is not necessarily a test. For example, `dotnet sln … list` inventories a solution; it does not compile or test it.
 
-For .NET or Node.js projects that need dependencies, writable build outputs or a running application, use **Factory settings → Project verification**. Read the [setup, trust requirements and runtime checks](project-verification.md) first. Restored packages and generated files are not shared with the agents or regular workflow checks.
+For .NET or Node.js projects that need dependencies, writable build outputs or a running application, use **Projects → Edit → Project verification**. Read the [setup, trust requirements and runtime checks](project-verification.md) first. Restored packages and generated files are not shared with the agents or regular workflow checks.
 
 ### Inspect the patch
 
@@ -73,7 +90,7 @@ The **Docs only?** condition requires a nonempty patch consisting entirely of `.
 
 ### Prevent new uses of an unsupported API
 
-Open **Factory settings → Architecture rules → Add rule**. For example:
+Open **Projects → Edit → Architecture rules → Add rule**. For example:
 
 | Field | Value |
 | --- | --- |
@@ -175,7 +192,7 @@ Inspect the patch, checks, reviewer verdict and attempts under **Run history**. 
 
 ### Deliver an approved patch
 
-1. At **Review & decide**, inspect the diff. If a project profile is configured, use **Verify reviewed patch** before approving. You can instead request changes or reject. Requesting changes requires an available repair. Rejecting preserves the checkpoint.
+1. At **Review & decide**, inspect the diff. If host verification is configured, use **Verify reviewed patch** before approving. You can instead request changes or reject. Requesting changes requires an available repair. Rejecting preserves the checkpoint.
 2. After completion, review **Artifacts**. For a Git project, **Deliver → Create local branch** checks the source and approved patch, then creates a commit on a new `foundry/` branch without switching the original checkout.
 3. Optionally use **Push & open draft PR**. This requires an authenticated GitHub CLI and matching GitHub.com fetch and push destinations for `origin`. A push can trigger CI and is not rolled back if PR creation fails. Refresh CI and review status explicitly.
 

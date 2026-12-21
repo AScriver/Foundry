@@ -51,6 +51,10 @@ export class Operations {
         item.dispatching = false;
       }
     this.record();
+    // Snapshot the legacy revision before granting each Git workflow its
+    // own profile. Never rewrite a version or rebind an existing queue.
+    if (engine.save && engine.config.projects === undefined && engine.config.factories.some(f => f.source))
+      this.saveConfig(engine.config);
   }
   record() {
     const config = this.engine.config;
@@ -59,7 +63,11 @@ export class Operations {
     return config;
   }
   saveConfig(data) {
-    const { revision, agents, factories, blocks, cases } = data;
+    // Undo/redo restores a server-recorded workspace, never a client-supplied
+    // exemption from the normal project switch checks.
+    const restoring = data.restoreRevision !== undefined;
+    if (restoring) data = { ...this.version(data.restoreRevision).config, revision: data.revision };
+    const { revision, agents, factories, blocks, cases, projects = [], bindings = [] } = data;
     validateCases(cases);
     if (blocks !== undefined) {
       ensure(Array.isArray(blocks) && blocks.length <= 40, 'Save up to 40 blocks.');
@@ -75,7 +83,7 @@ export class Operations {
         );
       }
     }
-    const next = this.engine.save({ revision, agents, factories, blocks, cases });
+    const next = this.engine.save({ revision, agents, factories, blocks, cases, projects, bindings }, restoring);
     this.record();
     return next;
   }
@@ -137,6 +145,7 @@ export class Operations {
         revision: task.revision,
         factoryId: task.factoryId,
         name: snapshot.factory.name,
+        projectName: snapshot.factory.projectName,
         source: snapshot.factory.source,
         commands: allNodes(snapshot.factory)
           .filter((n) => n.type === 'check' && n.checks.includes('command'))

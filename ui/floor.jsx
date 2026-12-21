@@ -77,7 +77,7 @@ export function nodeInfo(n, agents) {
   }[n.type];
   return {
     id,
-    sub,
+    sub: n.needsProjectRule ? 'Set project rule' : sub,
     color: n.type === 'condition' ? '#f8ae71' : n.type === 'scenario' ? '#85dfd3' : colors[id],
     Icon: icons[n.type] || Box,
   };
@@ -827,7 +827,9 @@ export function Console({ run, factory, cli, open, loaded }) {
       message: cli.available ? 'Local CLI detected  ·  v' + cli.version : cli.error,
       level: cli.available ? 'success' : 'warn',
     },
-    { label: 'Workspace', message: factory.source || 'Shipping calculator  ·  Bundled example', level: 'info' },
+    { label: 'Workspace', message: factory.source
+      ? [factory.projectName, factory.source, factory.ref || 'HEAD'].filter(Boolean).join(' · ')
+      : 'Shipping calculator  ·  Bundled example', level: 'info' },
   ];
   useLayoutEffect(() => {
     if (ref.current && following.current) ref.current.scrollTop = ref.current.scrollHeight;

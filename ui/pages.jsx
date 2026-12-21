@@ -100,7 +100,8 @@ export function Runs({ history, select }) {
           {filtered.map((r) => (
             <button key={r.id} onClick={() => select(r.id)}>
               <span>
-                <b>{r.name}{r.plan && ' · Step ' + r.plan.step + '/' + r.plan.total}</b>
+                <b>{r.name}{r.projectName && r.projectName !== r.name && ' · ' + r.projectName}
+                  {r.plan && ' · Step ' + r.plan.step + '/' + r.plan.total}</b>
                 <small>{r.outcome || r.brief}</small>
               </span>
               <code className={r.mode}>{r.mode}</code>
@@ -593,8 +594,9 @@ export function Guide({ close }) {
       <details>
         <summary>How to build your own factory</summary>
         <p>
-          Open the factory name menu → New factory. Start with a template or an empty work layer. For local Git,
-          choose a trusted checkout root. Snapshot scope can include selected folders and shared files.
+          Open the factory name menu → New factory. Start with a template or an empty work layer.
+          Choose a saved project or add a trusted Git root. Use Projects to edit shared settings or attach
+          more factories. Snapshot scope can include selected folders and shared files.
           A trusted verification profile can restore dependencies in a disposable copy, separate from agent work.
         </p>
         <p>

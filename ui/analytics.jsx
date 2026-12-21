@@ -275,11 +275,12 @@ function Lessons({ data, config, select, onLearn }) {
       )}
       {ideas.map((item) => {
         const factory = config.factories.find((f) => f.id === item.factoryId);
+        const otherProject = factory?.projectId !== data.runs.find(run => run.id === item.id)?.projectId;
         const saved = factory?.lessons?.includes(item.draft);
         const full = factory?.lessons?.length >= 12;
         const text = !factory
           ? 'Factory removed'
-          : saved
+          : otherProject ? 'Switch to original project' : saved
             ? 'Lesson saved'
             : full
               ? 'Lesson limit reached'
@@ -290,7 +291,7 @@ function Lessons({ data, config, select, onLearn }) {
             <p>{item.evidence}</p>
             <div className="an-actions">
               <button
-                disabled={!factory || saved || full}
+                disabled={!factory || otherProject || saved || full}
                 title={factory ? 'Review guidance for ' + factory.name : text}
                 onClick={async () => {
                   setError('');
