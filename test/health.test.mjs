@@ -1,0 +1,161 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { allNodes, example, routedTemplate, setWorkspace, starterAgents } from '../shared/blueprint.mjs';
+import { factoryHealth } from '../shared/health.mjs';
+import { edgesFor } from '../shared/graph.mjs';
+
+const git = () => setWorkspace(routedTemplate(), 'project', 'main');
+const node = (factory, id) => allNodes(factory).find(n => n.id === id);
+const inspect = (factory, agents = starterAgents) => factoryHealth({ factory, agents, cli: { available: true } });
+const gaps = factory => inspect(factory).rows.filter(row => row.gap);
+
+test('switching source leaves valid wiring but removes example coverage; selecting tests closes the gap', () => {
+  const factory = git();
+  const snapshot = structuredClone(factory);
+  assert.deepEqual(gaps(routedTemplate()), []);
+  const { rows, summary } = inspect(factory);
+  assert.equal(summary, '1 gap');
+  assert.equal(rows[0].detail, 'Valid graph');
+  const gap = rows.find(r => r.gap);
+  assert.match(gap.title, /Docs only\?: no/);
+  assert.match(gap.detail, /No code tests.*Code checks: Patch integrity/);
+  assert.equal(gap.action.node.id, 'tests');
+  assert.ok(rows.some(r => r.detail.includes('code tests exempt')));
+  assert.deepEqual(factory, snapshot);
+  node(factory, 'tests').checks.push('tests');
+  assert.deepEqual(gaps(factory), []);
+});
+
+test('continuing after a failed check is diagnostic, not a test bypass', () => {
+  const factory = structuredClone(example);
+  factory.edges = edgesFor(factory);
+  const connection = factory.edges.find(edge => edge.from === 'tests');
+  for (const when of ['always', 'failure']) {
+    connection.when = when;
+    // Keep the successful route open via the parallel review on failure-only wiring.
+    if (when === 'failure') node(factory, 'signoff').join = 'any';
+    const { rows } = inspect(factory);
+    assert.equal(rows[0].detail, 'Valid graph');
+    assert.deepEqual(rows.filter(row => row.gap), []);
+    assert.ok(rows.some(row => row.detail.includes('Tests configured')));
+    const run = { factory, agents: starterAgents, mode: 'live', results: { tests: { status: 'failed' } } };
+    const health = factoryHealth({ run });
+    assert.equal(health.summary, 'Failed');
+    assert.ok(health.evidenceRows.some(row => row.title === 'Test suite' && row.gap && /failed/.test(row.detail)));
+  }
+});
+
+test('a name is not a docs predicate; syntax and a custom command do not establish tests', () => {
+  const factory = git();
+  node(factory, 'classify').target = 'brief';
+  node(factory, 'tests').checks.push('tests');
+  const bypass = node(factory, 'docsPatch');
+  bypass.checks.push('syntax');
+  assert.equal(gaps(factory).length, 1);
+  assert.match(gaps(factory)[0].detail, /No code tests.*Docs checks.*syntax/);
+  bypass.checks.push('command');
+  bypass.argv = ['node', '--test'];
+  assert.match(gaps(factory)[0].detail, /Custom command configured.*unknown/);
+  bypass.checks.push('tests');
+  assert.deepEqual(gaps(factory), []);
+});
+
+test('report-only handoff flags every writing route and links to the output editor only in design', () => {
+  const factory = routedTemplate();
+  const output = allNodes(factory).find(n => n.type === 'output');
+  output.patch = false;
+  const findings = gaps(factory);
+  assert.equal(findings.length, 2);
+  for (const row of findings) {
+    assert.match(row.title, /Docs only\?: (yes|no) · Handoff/);
+    assert.ok(row.detail.includes(output.name));
+    assert.match(row.detail, /patch export disabled/);
+    assert.equal(row.action.kind, 'node');
+    assert.equal(row.action.node, output);
+  }
+  const run = { factory: structuredClone(factory), agents: starterAgents, mode: 'live' };
+  output.patch = true;
+  assert.deepEqual(gaps(factory), []);
+  const frozen = factoryHealth({ factory, run }).rows.filter(r => r.gap);
+  assert.equal(frozen.length, 2);
+  assert.ok(frozen.every(r => !r.action));
+});
+
+test('read-only analysis needs neither a patch nor approvals; missing output path is a wiring issue', () => {
+  const factory = git();
+  allNodes(factory).find(n => n.type === 'output').patch = false;
+  const agents = starterAgents.map(a => ({ ...a, access: 'read-only' }));
+  for (const n of allNodes(factory)) delete n.repairTo;
+  const { rows } = inspect(factory, agents);
+  assert.ok(rows.some(r => r.detail.includes('Read-only')));
+  assert.ok(!rows.some(r => r.gap));
+  factory.edges.pop();
+  assert.equal(inspect(factory, agents).rows[0].action.kind, 'wiring');
+  assert.match(inspect(factory, agents).rows[0].detail, /output/);
+});
+
+test('parallel checks and independent review count together, but not before a later edit', () => {
+  const factory = structuredClone(example);
+  assert.deepEqual(gaps(factory), []);
+  factory.layers.splice(-1, 0, { id: 'late', nodes: [{ ...node(factory, 'code'), id: 'edit', name: 'Late edit' }] });
+  assert.deepEqual(gaps(factory).map(r => r.detail), [
+    'No code tests after Late edit', 'No independent review after Late edit', 'No approval gate after Late edit',
+  ]);
+});
+
+test('run uses frozen roles and factory, never offers edits, and distinguishes live reports from simulation', () => {
+  const run = { factory: git(), agents: starterAgents, mode: 'preview', results: {
+    tests: { status: 'completed', text: 'Node tests\n3 Node test(s) passed.' },
+    docsPatch: { status: 'skipped' },
+  } };
+  node(run.factory, 'tests').checks.push('tests');
+  const project = () => factoryHealth({ run, factory: example, agents: [] });
+  const report = () => project().evidenceRows.find(r => r.title === 'Code checks').detail;
+  assert.match(report(), /Preview.*unverified/);
+  assert.doesNotMatch(report(), /passed/);
+  assert.ok(project().rows.some(r => r.detail.includes('Local Git')));
+  assert.ok(project().rows.every(r => !r.action && !r.gap));
+  run.mode = 'live';
+  assert.match(report(), /Node tests passed/);
+  assert.match(project().evidenceRows.find(r => r.title === 'Docs checks').detail, /skipped.*unverified/);
+  run.results.tests.text = 'JavaScript syntax\nSkipped: no changed JavaScript files to check.';
+  assert.match(report(), /skips reported.*unverified/);
+  run.results.tests.status = 'failed';
+  assert.equal(project().summary, 'Failed');
+  assert.match(report(), /failed/);
+  delete run.results.tests;
+  assert.match(report(), /unverified/);
+});
+
+test('live custom command reports Node skips without proving test coverage', () => {
+  const factory = git();
+  const check = node(factory, 'tests');
+  check.checks.push('command');
+  check.argv = ['node', '--test'];
+  const run = { factory, agents: starterAgents, mode: 'live', results: {} };
+  for (const marker of ['ℹ', '#']) {
+    for (const count of [6, 0]) {
+      run.results.tests = { status: 'completed', text: 'Custom command\n' + marker + ' pass 215\n' + marker + ' skipped ' + count };
+      const row = factoryHealth({ run }).evidenceRows.find(r => r.title === check.name);
+      assert.equal(row.skipped, count > 0);
+      assert.equal(row.detail.includes('skips reported'), count > 0);
+      assert.match(row.detail, /test coverage unverified/);
+      assert.doesNotMatch(row.detail, /passed/);
+    }
+  }
+});
+
+test('full verification at a waiting gate requires matching measured patch and revision', () => {
+  const factory = git();
+  factory.fullVerification = true;
+  const gate = { status: 'waiting', patchId: 'patch', verificationError: 'Build failed' };
+  const run = { factory, agents: starterAgents, mode: 'live', sourceRevision: 'rev', results: { signoff: gate } };
+  const report = () => factoryHealth({ run }).evidenceRows.find(r => r.title === node(factory, 'signoff').name);
+  assert.equal(factoryHealth({ run }).summary, 'Failed');
+  assert.match(report().detail, /Build failed/);
+  delete gate.verificationError;
+  gate.verification = { passed: true, built: true, tests: 5, skipped: 0, patchId: 'old', sourceRevision: 'rev' };
+  assert.match(report().detail, /unverified/);
+  gate.verification.patchId = 'patch';
+  assert.match(report().detail, /waiting.*verification passed/);
+});

@@ -811,6 +811,7 @@ function App() {
             )}
           </section>
           <Floor
+            cli={cli}
             key={run?.id || f.id}
             factory={f}
             agents={agents}

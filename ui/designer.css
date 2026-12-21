@@ -290,6 +290,36 @@
 .designer .tools {
   z-index: 5;
 }
+.designer .tools .health-trigger {
+  color: var(--light);
+  background: var(--border);
+  white-space: nowrap;
+  font-weight: 600;
+}
+.designer .tools .health-trigger.attention,
+.health-row b {
+  color: var(--orange);
+}
+.health-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 10px 0;
+  border-top: 1px solid var(--border);
+  color: var(--muted);
+  line-height: 1.5;
+}
+.health-row > div {
+  flex: 1 1 220px;
+  overflow-wrap: anywhere;
+}
+.health-row strong {
+  color: var(--light);
+}
+.health-detail h3 {
+  margin: 14px 0 8px;
+}
 .designer .tools.manage button {
   gap: 7px;
 }
@@ -303,7 +333,7 @@
   bottom: 19px;
   left: 50%;
   transform: translateX(-50%);
-  max-width: calc(100% - 570px);
+  max-width: calc(100% - 880px);
   background: #282531;
   border: 1px solid #4f4e64;
   color: #dedbea;
@@ -414,23 +444,32 @@
   max-height: 44vh;
   overflow: auto;
 }
-@media (max-width: 1100px) {
-  .designer .drawing-hint {
-    left: 44%;
-    max-width: calc(100% - 540px);
-  }
-}
-@media (max-width: 825px) {
+@media (max-width: 1200px) {
   .designer .tools.manage button span,
   .designer .tools .route-expand {
     display: none;
   }
   .designer .drawing-hint {
-    left: 52%;
-    max-width: calc(100% - 370px);
+    left: 45%;
+    max-width: calc(100% - 560px);
+  }
+}
+@media (max-width: 825px) {
+  .designer .drawing-hint {
+    left: 50%;
+    max-width: 95%;
+    bottom: 58px;
   }
 }
 @media (max-width: 560px) {
+  .designer .tools .health-trigger {
+    position: absolute;
+    bottom: 42px;
+    right: 0;
+  }
+  .designer .tools .health-trigger + i {
+    display: none;
+  }
   .designer .tools.zoom button:not(.icon) {
     width: 42px;
     font-size: 11px;
@@ -440,7 +479,7 @@
   }
   .designer .drawing-hint {
     left: 50%;
-    bottom: 56px;
+    bottom: 92px;
     max-width: 95%;
   }
 }
@@ -448,12 +487,14 @@
   .designer .lane-heading {
     top: 9px;
   }
+}
+@media (max-height: 790px) and (min-width: 826px) {
   .designer .drawing-hint {
     bottom: 12px;
   }
 }
 @media (max-width: 560px) and (max-height: 790px) {
   .designer .drawing-hint {
-    bottom: 54px;
+    bottom: 90px;
   }
 }

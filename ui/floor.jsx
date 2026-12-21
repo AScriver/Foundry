@@ -37,6 +37,7 @@ import { edgesFor, graphIssues } from '../shared/graph.mjs';
 import { colors, Sprite } from './sprites';
 import { IconButton, Status, time, active, fileLink, Dialog } from './common';
 import { RoutingDialog, ConnectionDialog, WireLayer, suggestedWire } from './connections';
+import { Health } from './health';
 import './designer.css';
 
 const icons = {
@@ -318,7 +319,7 @@ function drawingPath(origin, end, port) {
   );
 }
 
-export function Floor({ factory, agents, run, open, onChange }) {
+export function Floor({ factory, agents, run, open, onChange, cli }) {
   const ref = useRef(null),
     pointer = useRef(null),
     suppress = useRef(false),
@@ -676,6 +677,8 @@ export function Floor({ factory, agents, run, open, onChange }) {
         <IconButton label="Fit to view" icon={Scan} onClick={() => setView(geo.fit)} />
       </div>
       <div className="tools manage">
+        <Health factory={factory} agents={agents} cli={cli} run={run} open={open} wiring={wiring} />
+        <i />
         {!run && shifted && <IconButton icon={RotateCcw} label="Reset layout" onClick={resetLayout} />}
         <button
           type="button"
