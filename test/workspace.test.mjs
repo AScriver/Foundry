@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { mkdtemp, mkdir, readFile, readdir, realpath, rename, rm, writeFile } from 'node:fs/promises';
+import { cp, mkdtemp, mkdir, readFile, readdir, realpath, rename, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -31,13 +31,16 @@ async function fixture(t) {
 }
 
 test('checkout identity follows commits but not a replacement clone with the same head', async (t) => {
-  const { cwd, dir } = await fixture(t);
+  const { dir } = await fixture(t);
+  const cwd = path.join(dir, 'source');
+  await mkdir(cwd);
+  await git(cwd, 'init', '--quiet', '--template=', '--initial-branch=main');
   const identity = await checkoutIdentity(cwd);
   await git(cwd, 'commit', '--allow-empty', '-qm', 'next');
   assert.equal(await checkoutIdentity(cwd), identity);
   const old = path.join(dir, 'original');
   await rename(cwd, old);
-  await git(dir, 'clone', '-q', '--no-local', old, cwd);
+  await cp(old, cwd, { recursive: true, force: false, errorOnExist: true });
   assert.equal(await git(cwd, 'rev-parse', 'HEAD'), await git(old, 'rev-parse', 'HEAD'));
   assert.notEqual(await checkoutIdentity(cwd), identity);
 });

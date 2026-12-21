@@ -6,7 +6,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtemp, mkdir, realpath, rename, rm, writeFile, readFile } from 'node:fs/promises';
+import { cp, mkdtemp, mkdir, realpath, rename, rm, writeFile, readFile } from 'node:fs/promises';
 import { join, dirname } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
@@ -88,8 +88,8 @@ async function fixture(t) {
   await writeFile(join(sourceA, files[1]), firstTests);
   git(sourceA, 'add', '--all');
   git(sourceA, 'commit', '--quiet', '-m', 'Count partially used bins');
-  git(root, 'clone', '--no-hardlinks', '--quiet', '--template=', sourceA, sourceB);
-  git(sourceB, 'remote', 'remove', 'origin');
+  // Independent object databases, no transport, shell or hard links.
+  await cp(sourceA, sourceB, { recursive: true, force: false, errorOnExist: true });
   assert.equal(git(sourceA, 'rev-parse', 'HEAD'), git(sourceB, 'rev-parse', 'HEAD'));
   open();
   const factory = setWorkspace(routedTemplate(), sourceA, 'main');
@@ -192,8 +192,7 @@ async function fixture(t) {
     const previous = join(root, 'blue', 'original');
     const revision = git(sourceA, 'rev-parse', 'HEAD');
     await rename(sourceA, previous);
-    git(root, 'clone', '--no-hardlinks', '--quiet', '--template=', sourceB, sourceA);
-    git(sourceA, 'remote', 'remove', 'origin');
+    await cp(sourceB, sourceA, { recursive: true, force: false, errorOnExist: true });
     assert.equal(git(sourceA, 'rev-parse', 'HEAD'), revision);
   };
   return {
