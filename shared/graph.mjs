@@ -88,7 +88,17 @@ export function graphIssues(factory, agents) {
         issues.push(node.name + ': pick a writer from an earlier layer for repairs.');
     }
   }
-  if (factory.requireApproval && ![...nodes.values()].some((n) => n.type === 'gate'))
+  if (factory.fullVerification) {
+    if (!factory.source) issues.push('Full verification requires a local Git project.');
+    const ordered = [...nodes.values()];
+    const writer = ordered.findLastIndex((n) => n.type === 'agent' &&
+      agents?.some((a) => a.id === n.agentId && a.access === 'workspace-write'));
+    if (agents && writer < 0) issues.push('Full verification needs a workspace writer to create a patch.');
+    if (writer >= 0 && ordered.slice(0, writer).some((n) => n.type === 'gate'))
+      issues.push('For full verification, move every approval gate after the final writer.');
+    if (!ordered.slice(writer + 1).some((n) => n.type === 'gate'))
+      issues.push('Full verification requires a final gate after the last writer.');
+  } else if (factory.requireApproval && ![...nodes.values()].some((n) => n.type === 'gate'))
     issues.push('This policy requires an approval gate before delivery.');
   return [...new Set(issues)];
 }

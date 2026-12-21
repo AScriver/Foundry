@@ -4,7 +4,7 @@ import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { rm } from 'node:fs/promises';
 import { join, isAbsolute, delimiter } from 'node:path';
 import { promisify } from 'node:util';
-import { allNodes, byId, ensure, validText } from '../shared/blueprint.mjs';
+import { allNodes, byId, ensure, validText, verifiedPatch } from '../shared/blueprint.mjs';
 import { createPatch, resolveSource } from './workspace.mjs';
 const execute = promisify(execFile);
 const binary = (name) =>
@@ -148,6 +148,9 @@ export class Delivery {
       );
       const finalGate = steps[gate].id;
       const result = r.results[finalGate];
+      if (r.factory.fullVerification)
+        ensure(verifiedPatch(result?.verification, fingerprint, r.sourceRevision),
+          'Delivery requires passing full verification for this patch.');
       ensure(
         r.approval.action === 'approve' &&
           r.approval.nodeId === finalGate &&

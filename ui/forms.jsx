@@ -37,6 +37,9 @@ import {
   efforts,
   checks,
   example,
+  configureFoundry,
+  setWorkspace,
+  quickCoverage,
   starterAgents,
   byId,
   types,
@@ -47,7 +50,7 @@ import {
   pruneReferences,
 } from '../shared/blueprint.mjs';
 import { ancestorIds, edgesFor } from '../shared/graph.mjs';
-import { Dialog, Field, Toggle, Info, Problem, IconButton, field, uid, copy } from './common';
+import { api, Dialog, Field, Toggle, Info, Problem, IconButton, field, uid, copy } from './common';
 import { Sprite } from './sprites';
 import { Preflight } from './preflight';
 import './library.css';
@@ -175,31 +178,6 @@ export function AgentForm({ config, agent, fork, save, close }) {
     </Dialog>
   );
 }
-function setWorkspace(draft, source, ref) {
-  const f = copy(draft);
-  const oldSource = f.source;
-  f.source = source;
-  f.ref = source ? ref.trim() : '';
-  const first = f.layers[0].nodes[0];
-  const bundled = example.layers[0].nodes[0];
-  if (!source) {
-    if (oldSource && !first.brief && !first.criteria)
-      Object.assign(first, { brief: bundled.brief, criteria: bundled.criteria });
-    return f;
-  }
-  if (first.brief === bundled.brief) first.brief = '';
-  if (first.criteria === bundled.criteria) first.criteria = '';
-  for (const n of allNodes(f)) {
-    if (n.type !== 'check') continue;
-    const wasSample = !oldSource && n.checks.includes('scenario');
-    // Never assume a Git project uses the bundled example's JS/Node stack.
-    n.checks = n.checks.filter((c) => c !== 'scenario' && !(wasSample && ['syntax', 'tests'].includes(c)));
-    if (!n.checks.length) n.checks = ['changes'];
-    if (wasSample && n.name === 'Test suite' && n.checks.length === 1 && n.checks[0] === 'changes')
-      n.name = 'Patch integrity';
-  }
-  return f;
-}
 function templateFor(template, factory) {
   if (template === 'routed') return routedTemplate();
   if (template === 'current') return copy(factory);
@@ -259,6 +237,24 @@ export function FactoryForm({ config, factory, close, save, create }) {
   const [ref, setRef] = useState(draft.ref || '');
   const [project, setProject] = useState(!!draft.source);
   const [recommendation, setRecommendation] = useState(null);
+  const [settingUp, setSettingUp] = useState(false);
+  const [setupError, setSetupError] = useState('');
+  async function useFoundry() {
+    setSettingUp(true);
+    setSetupError('');
+    try {
+      const target = await api('self-project', { factoryId: create ? undefined : factory.id });
+      setDraft(configureFoundry(view, target));
+      setSource(target.source);
+      setRef(target.ref);
+      setProject(true);
+      setRecommendation(null);
+    } catch (error) {
+      setSetupError(error.message);
+    } finally {
+      setSettingUp(false);
+    }
+  }
   const view = useMemo(() => {
     const f = setWorkspace(draft, project ? source.trim() : '', ref);
     if (recommendation && recommendation.source === f.source && (recommendation.ref || '') === (f.ref || ''))
@@ -339,6 +335,10 @@ export function FactoryForm({ config, factory, close, save, create }) {
           <option value="git">Local Git project · Committed files</option>
         </select>
       </Field>
+      <button type="button" disabled={settingUp} onClick={useFoundry}>
+        {settingUp ? 'Preparing worktree…' : 'Use this Foundry'}
+      </button>
+      {setupError && <Problem message={setupError} />}
       {project ? (
         <>
           <div className="cols factory-source">
@@ -426,11 +426,21 @@ export function FactoryForm({ config, factory, close, save, create }) {
         </Field>
       </div>
       <Toggle
-        value={!!draft.requireApproval}
-        set={(requireApproval) => setDraft({ ...draft, requireApproval })}
+        value={!!view.fullVerification || !!draft.requireApproval}
+        set={(requireApproval) => setDraft({ ...draft, requireApproval: !!view.fullVerification || requireApproval })}
         label="Require human approval before delivery"
         hint="Stops delivery unless an approval gate has cleared the final changes. Add a gate in the designer."
       />
+      {project && (
+        <Toggle
+          value={!!draft.fullVerification}
+          set={(fullVerification) => setDraft({ ...draft, fullVerification,
+            requireApproval: fullVerification || !!draft.requireApproval })}
+          label="Require full Foundry verification"
+          hint="Only for this Foundry’s linked worktree. Requires a final approval gate and explicit host execution consent."
+        />
+      )}
+      {view.fullVerification && <Info>{quickCoverage}</Info>}
       {!create && config.factories.length > 1 && <small>Removing this factory keeps its run history.</small>}
     </Dialog>
   );

@@ -7,9 +7,28 @@ import test from 'node:test';
 import { promisify } from 'node:util';
 import { allNodes, example } from '../shared/blueprint.mjs';
 import { preflight, preflightWorkspace } from '../server/preflight.mjs';
-import { prepareWorkspace, resolveSource, runCheck, verifyProjectCommand } from '../server/workspace.mjs';
+import { committedTests, prepareWorkspace, resolveSource, runCheck, verifyProjectCommand } from '../server/workspace.mjs';
 
 const execute = promisify(execFile);
+
+test('Foundry suite discovery uses the selected commit rather than checkout files', async (t) => {
+  const { source } = await fixture(t, { 'test/metrics.test.mjs': 'throw Error()' });
+  await writeFile(path.join(source, 'test', 'custom.test.mjs'), '');
+  await rm(path.join(source, 'test', 'metrics.test.mjs'));
+  assert.deepEqual(await committedTests({ source, ref: 'main' }), ['test/metrics.test.mjs']);
+});
+
+test('preflight checks the actual runs directory and rejects foreign full verification', async (t) => {
+  const { factory } = await fixture(t, pyFiles);
+  const runRoot = path.join(factory.source, 'runs');
+  await mkdir(runRoot);
+  const nested = await preflight(factory, { runRoot });
+  assert.equal(nested.ok, false);
+  assert.match(nested.errors.join(), /outside the source/);
+  const foreign = await preflight({ ...factory, fullVerification: true }, { installation: runRoot });
+  assert.equal(foreign.ok, false);
+  assert.match(foreign.errors.join(), /linked worktree/);
+});
 const suite = (factory) => allNodes(factory).find((item) => item.type === 'check');
 const python = ['python', '-B', '-m', 'unittest', 'discover'];
 const pyFiles = {

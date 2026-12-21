@@ -9,6 +9,8 @@ import { ensure } from '../shared/blueprint.mjs';
 import { Operations, userTask } from './operations.mjs';
 import { Delivery, readIssue } from './delivery.mjs';
 import { preflight } from './preflight.mjs';
+import { selfProject } from './self-project.mjs';
+import { committedTests } from './workspace.mjs';
 import { Baselines } from './baselines.mjs';
 import { summarizeRun } from '../shared/metrics.mjs';
 const base = fileURLToPath(new URL('../', import.meta.url));
@@ -119,11 +121,17 @@ const server = createServer(async (req, res) => {
       if (req.headers['x-foundry'] !== nonce || req.headers.origin !== origin)
         return send({ error: 'Reload Foundry to reconnect.' }, 403);
       const data = await body(req);
+      if (path === '/api/self-project') {
+        const factory = engine.config.factories.find((f) => f.id === data.factoryId);
+        const target = await selfProject({ installation: base, source: factory?.source });
+        return send({ ...target, suites: await committedTests(target) });
+      }
+      if (path === '/api/verify') return send(await engine.verify(data));
       if (path === '/api/config') return send(operations.saveConfig(data));
       if (path === '/api/versions') return send(operations.publish(data));
       if (path === '/api/runs') return send(engine.start({ ...userTask(data), baseline: recordedBaseline(data) }));
       if (path === '/api/action')
-        return send(engine.action(data.id, data.action, data.gate, data.comment, data.attempt));
+        return send(await engine.action(data.id, data.action, data.gate, data.comment, data.attempt));
       if (path === '/api/retry') return send(await engine.retryRequest(data));
       if (path === '/api/queue')
         return send(
@@ -137,6 +145,8 @@ const server = createServer(async (req, res) => {
         const controller = new AbortController();
         res.once('close', () => controller.abort());
         const report = await preflight(data.factory, {
+          installation: base,
+          runRoot: join(engine.root, 'runs'),
           baseline: data.baseline === true,
           expectedRevision: data.expectedRevision,
           signal: controller.signal,
@@ -164,7 +174,7 @@ server.once('error', (e) => {
   process.exitCode = 1;
 });
 server.listen(port, '127.0.0.1', () => {
-  engine = new FactoryEngine(join(base, '.local'));
+  engine = new FactoryEngine(join(base, '.local'), { installation: base });
   operations = new Operations(engine);
   delivery = new Delivery(engine);
   loop = setInterval(() => {

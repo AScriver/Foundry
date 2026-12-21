@@ -2,7 +2,8 @@ import { useEffect, useState } from 'react';
 import { Plus, CopyPlus, Check, ChevronRight, Download, ExternalLink, Terminal, Search } from 'lucide-react';
 import { allNodes, byId } from '../shared/blueprint.mjs';
 import { validTokens } from '../shared/metrics.mjs';
-import { Dialog, Info, IconButton, Field, Status, stamp, time, duration, Problem, fileLink } from './common';
+import { api, Dialog, Info, IconButton, Field, Status, stamp, time, duration, Problem, fileLink } from './common';
+import { quickCoverage } from '../shared/blueprint.mjs';
 import { FilesPanel, nodeInfo } from './floor';
 import { colors, Sprite } from './sprites';
 
@@ -192,6 +193,8 @@ function Previous({ result }) {
 }
 export function Details({ run, open, close, node, file, onDecision, gate: reviewGate, attempt, reviewBlocked }) {
   const [comment, edit] = useState('');
+  const [checking, setChecking] = useState(false);
+  const [checkError, setCheckError] = useState('');
   const stale = onDecision && (reviewGate !== run.gate || attempt !== run.results[reviewGate]?.attempt);
   const [text, setText] = useState(''),
     [error, setError] = useState('');
@@ -289,6 +292,23 @@ export function Details({ run, open, close, node, file, onDecision, gate: review
     );
   }
   const approval = byId(allNodes(run.factory), run.gate);
+  const full = run.mode === 'live' && run.factory.fullVerification;
+  const step = run.results[run.gate || run.approval?.nodeId];
+  const evidence = step?.verification;
+  const busy = checking || step?.verifying;
+  async function verify() {
+    if (!window.confirm('Have you reviewed the diff and trust this code? Build and tests execute on your host in a disposable checkout, NOT a sandbox.')) return;
+    setChecking(true);
+    setCheckError('');
+    try {
+      await api('verify', { id: run.id, gate: reviewGate, attempt, workspace: run.workspace,
+        sourceRevision: run.sourceRevision, patchId: step.patchId, confirm: true });
+    } catch (error) {
+      setCheckError(error.message);
+    } finally {
+      setChecking(false);
+    }
+  }
   const verifiers = allNodes(run.factory).filter(
     (n) => run.results[n.id] && (n.type === 'check' || n.type === 'scenario' || n.review),
   );
@@ -306,7 +326,7 @@ export function Details({ run, open, close, node, file, onDecision, gate: review
       }
       close={close}
       extra={
-        gate && !reviewBlocked ? (
+        gate && !reviewBlocked && !busy ? (
           <>
             <button type="button" className="danger" onClick={() => onDecision('reject', comment)}>
               Reject
@@ -319,7 +339,7 @@ export function Details({ run, open, close, node, file, onDecision, gate: review
             <button
               className="primary"
               type="button"
-              disabled={!!patch && !text}
+              disabled={(!!patch && !text) || (full && !evidence)}
               onClick={() => onDecision('approve', comment)}
             >
               <Check />
@@ -468,6 +488,21 @@ export function Details({ run, open, close, node, file, onDecision, gate: review
           })}
       </div>
       {gate ? preview : <FilesPanel run={run} open={open} />}
+      {full && (
+        <>
+          <Info>{quickCoverage}</Info>
+          {evidence ? (
+            <Info>Build passed · {evidence.tests} tests passed · {evidence.skipped} skipped · {evidence.durationMs} ms
+              <br />Commit {evidence.sourceRevision}<br />Patch {evidence.patchId}</Info>
+          ) : busy ? <Info>Building and running the full suite on the host…</Info> : gate && (
+            <>
+              <Info>Review the diff first. Only run trusted code: this executes on the host in a disposable checkout, not a sandbox.</Info>
+              <button type="button" disabled={!text || reviewBlocked} onClick={verify}>Verify build and full suite</button>
+              {(checkError || step?.verificationError) && <Problem message={checkError || step.verificationError} />}
+            </>
+          )}
+        </>
+      )}
       <small>
         Revision {run.revision} · {run.id}
         <br />

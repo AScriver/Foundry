@@ -135,6 +135,14 @@ export async function resolveSource(source, ref = 'HEAD', signal) {
   return source ? revisionOf(await sourceRoot(source, signal), ref, signal) : 'starter-v1';
 }
 
+// The linked checkout may be on a different branch or have untracked files.
+export async function committedTests({ source, ref }) {
+  const revision = await resolveSource(source, ref);
+  const listing = await git(source)(['ls-tree', '-rz', revision, '--', 'test'], { limit: 4 * MiB });
+  return listing.split('\0').filter((row) => /^100(?:644|755) blob /.test(row))
+    .map((row) => row.slice(row.indexOf('\t') + 1)).filter((name) => name.endsWith('.test.mjs'));
+}
+
 export function requireOutsideSource(root, target) {
   const relative = path.relative(root, target);
   if (relative !== '..' && !relative.startsWith('..' + path.sep) && !path.isAbsolute(relative)) {

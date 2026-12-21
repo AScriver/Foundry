@@ -1,12 +1,14 @@
 import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
-import { cp, mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
+import { cp, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { FactoryEngine } from '../server/engine.mjs';
-import { defaultConfig, developerReturn, routedTemplate } from '../shared/blueprint.mjs';
+import { allNodes, configureFoundry, defaultConfig, developerReturn, routedTemplate, validateConfig, validateStart } from '../shared/blueprint.mjs';
+import { edgesFor } from '../shared/graph.mjs';
+
 import { analyzeRuns, summarizeRun } from '../shared/metrics.mjs';
 
 // Exercise the real scheduler, events, configuration and disk persistence, but
@@ -47,6 +49,193 @@ async function fixture(t, overrides = {}) {
   }
   return { engine, request, reopen, restartCopy };
 }
+
+test('Foundry setup selects quick checks and preserves a compatible custom suite', () => {
+  const target = { source: 'linked', ref: 'feature/current',
+    suites: ['test/metrics.test.mjs', 'test/benchmarks.test.mjs', 'test/nodes.test.mjs'] };
+  const factory = configureFoundry(defaultConfig().factories[0], target);
+  assert.equal(factory.source, target.source);
+  assert.equal(factory.ref, target.ref);
+  assert.equal(factory.layers[0].nodes[0].brief, '');
+  assert.equal(factory.layers[0].nodes[0].criteria, '');
+  const check = factory.layers.flatMap((l) => l.nodes).find((n) => n.type === 'check');
+  assert.equal(factory.requireApproval, true);
+  assert.equal(factory.fullVerification, true);
+  assert.deepEqual(check.checks, ['changes', 'syntax', 'command']);
+  const quick = ['node', '--test', 'test/metrics.test.mjs', 'test/benchmarks.test.mjs'];
+  assert.deepEqual(check.argv, quick);
+  check.argv = ['node', '--test', 'test/custom.test.mjs'];
+  const selected = () => configureFoundry(factory, target).layers.flatMap((l) => l.nodes)
+    .find((n) => n.type === 'check').argv;
+  assert.deepEqual(selected(), quick);
+  check.argv = ['node', '--test', '--test-reporter=tap', 'test/metrics.test.mjs'];
+  assert.deepEqual(selected(), check.argv);
+  for (const flags of [['--test-concurrency=1'], ['--test-concurrency', '1'], ['--test-timeout', '5000'],
+    ['--test-timeout=5000'], ['--test-isolation', 'none'], ['--test-reporter', 'tap', '--test-timeout', '5000']]) {
+    const command = ['node', '--test', ...flags, 'test/metrics.test.mjs'];
+    check.argv = [...command];
+    assert.deepEqual(selected(), command);
+  }
+  check.argv = ['node', '--test', '--test-skip-pattern=^paths outside the snapshot, links and non-text inputs stop the check even for negative rules$', 'test/*.test.mjs'];
+  assert.deepEqual(selected(), check.argv);
+  check.argv = ['node', '--test', '--test-concurrency', '0', 'test/metrics.test.mjs'];
+  assert.deepEqual(selected(), quick);
+  check.argv = ['node', '--test', 'test/meter.test.mjs'];
+  assert.deepEqual(selected(), quick);
+  target.suites.push('test/meter.test.mjs');
+  assert.deepEqual(selected(), check.argv);
+  check.argv = ['node', '--test', '--test-isolation=none', 'test/meter.test.mjs'];
+  assert.deepEqual(selected(), check.argv);
+  check.argv = ['node', '--test', '--test-reporter-destination=results', 'test/metrics.test.mjs'];
+  assert.deepEqual(selected(), quick);
+  check.argv = ['node', '--test', 'test/nodes.test.mjs'];
+  assert.deepEqual(selected(), quick);
+});
+
+test('Foundry setup preserves --test-isolation=none even without fallback suites', () => {
+  const config = defaultConfig();
+  const target = { source: 'linked', ref: 'feature/current' };
+  const draft = configureFoundry(config.factories[0], target);
+  const command = ['node', '--test', '--test-isolation=none', 'test/meter.test.mjs'];
+  for (const node of allNodes(draft)) {
+    if (node.type === 'check') node.argv = [...command];
+  }
+  const factory = configureFoundry(draft, { ...target, suites: ['test/meter.test.mjs'] });
+  validateConfig({ ...config, factories: [factory] });
+  assert.deepEqual(allNodes(factory).find((node) => node.type === 'check').argv, command);
+});
+
+test('Foundry setup connects a missing quick check before approval in automatic and manual graphs', () => {
+  for (const manual of [false, true]) {
+    const config = defaultConfig();
+    const draft = config.factories[0];
+    draft.layers[3].nodes = draft.layers[3].nodes.filter((node) => node.type !== 'check');
+    if (manual) draft.edges = edgesFor(draft);
+    const target = { source: join(tmpdir(), 'linked'), ref: 'main' };
+    const factory = configureFoundry(configureFoundry(draft, target), target);
+    validateConfig({ ...config, factories: [factory] });
+    const checks = allNodes(factory).filter((node) => node.type === 'check');
+    assert.equal(checks.length, 1);
+    const [check] = checks;
+    assert.deepEqual(check.checks, ['changes', 'syntax', 'command']);
+    assert.deepEqual(check.argv, ['node', '--test', 'test/metrics.test.mjs', 'test/benchmarks.test.mjs']);
+    const edges = edgesFor(factory);
+    assert.ok(edges.some((edge) => edge.from === 'review' && edge.to === check.id));
+    assert.deepEqual(edges.filter((edge) => edge.to === 'signoff'),
+      [{ from: check.id, to: 'signoff', when: 'success' }]);
+  }
+});
+
+test('full verification rejects an approval before a writer instead of stranding an empty patch', () => {
+  const config = defaultConfig();
+  const f = configureFoundry(config.factories[0], { source: join(tmpdir(), 'linked'), ref: 'main' });
+  const gate = allNodes(f).find((n) => n.type === 'gate');
+  f.layers.splice(1, 0, { id: 'early', name: 'Intake review', nodes: [{ ...gate, id: 'earlyGate' }] });
+  config.factories = [f];
+  assert.throws(() => validateStart(f, "Task", "Verify", config.agents), /every approval gate after the final writer/);
+  f.fullVerification = false;
+  assert.doesNotThrow(() => validateStart(f, "Task", "Verify", config.agents));
+});
+
+test('an empty verified route fails with guidance instead of parking an unapprovable run', async (t) => {
+  const { engine, request } = await fixture(t, {
+    isSelfProject: async () => true,
+    createPatch: async () => '',
+  });
+  const task = projectRequest(engine, request);
+  task.snapshot.factory = configureFoundry(task.snapshot.factory, { source: task.snapshot.factory.source, ref: 'main' });
+  const run = engine.start(task);
+  await until(run, 'failed');
+  assert.match(run.results.signoff.error, /non-empty patch/);
+  assert.equal(run.gate, null);
+  assert.equal(run.approval, undefined);
+});
+
+test('only a confirmed current gate can verify; approval and report require matching evidence', async (t) => {
+  let calls = 0, patch = 'diff';
+  const { engine, request } = await fixture(t, {
+    installation: 'installed',
+    isSelfProject: async () => true,
+    createPatch: async () => patch,
+    verifyFoundry: async (options) => {
+      calls++;
+      assert.equal(options.installation, 'installed');
+      assert.equal(options.patch, 'diff');
+      assert.equal(options.source, task.snapshot.factory.source);
+      return { passed: true, tests: 10, skipped: 0, durationMs: 20, built: true,
+        patchId: data.patchId, sourceRevision: options.sourceRevision };
+    },
+  });
+  const task = projectRequest(engine, request);
+  task.snapshot.factory = configureFoundry(task.snapshot.factory, { source: task.snapshot.factory.source, ref: 'main' });
+  const run = engine.start(task);
+  await until(run, 'waiting');
+  const { id, gate, workspace, sourceRevision } = run;
+  const result = run.results[gate];
+  const { attempt, patchId } = result;
+  const data = { id, gate, attempt, workspace, sourceRevision, patchId, confirm: true };
+  const approve = () => engine.action(id, 'approve', gate, '', attempt);
+  assert.throws(approve, /verification/);
+  await assert.rejects(engine.verify({ ...data, confirm: false }), /Confirm/);
+  for (const key of ['id', 'gate', 'attempt', 'workspace', 'sourceRevision', 'patchId'])
+    await assert.rejects(engine.verify({ ...data, [key]: 'stale' }), /Stale|pending/);
+  patch = 'changed';
+  await assert.rejects(engine.verify(data), /changed/);
+  assert.equal(calls, 0);
+  patch = 'diff';
+  const pending = engine.verify({ ...data, installation: 'foreign' });
+  assert.throws(approve, /finish/);
+  await assert.rejects(engine.verify(data), /already/);
+  const evidence = await pending;
+  assert.deepEqual(result.verification, evidence);
+  await assert.rejects(engine.verify(data), /already/);
+  assert.equal(calls, 1);
+  patch = 'post-verification edit';
+  await assert.rejects(approve(), /changed/);
+  assert.equal(run.status, 'waiting');
+  assert.equal(result.verification, undefined);
+  assert.throws(approve, /verification/);
+  patch = 'diff';
+  await engine.verify(data);
+  await approve();
+  await until(run, 'completed');
+  const report = JSON.parse(await readFile(join(engine.root, 'runs', id, 'report.txt'), 'utf8'));
+  assert.deepEqual(report.verification, evidence);
+});
+
+test('full verification rejects skips, expires on revision, and never runs for preview', async (t) => {
+  let calls = 0;
+  const { engine, request } = await fixture(t, {
+    isSelfProject: async () => true,
+    verifyFoundry: async ({ sourceRevision }) => ({
+      passed: true, tests: 3, built: true, skipped: ++calls === 1 ? 1 : 0, durationMs: 4,
+      sourceRevision, patchId: engine.active.r.checkpoint,
+    }),
+  });
+  const task = projectRequest(engine, request);
+  task.snapshot.factory.fullVerification = true;
+  const preview = engine.start({ ...task, mode: 'preview' });
+  await until(preview, 'waiting');
+  await assert.rejects(engine.verify({ id: preview.id, gate: preview.gate, confirm: true }), /live/);
+  engine.action(preview.id, 'approve', preview.gate, '', 1);
+  await until(preview, 'completed');
+  assert.equal(calls, 0);
+
+  const run = engine.start(task);
+  await until(run, 'waiting');
+  const { id, gate, sourceRevision, workspace } = run;
+  const data = { id, gate, sourceRevision, workspace, attempt: 1, patchId: run.checkpoint, confirm: true };
+  await assert.rejects(engine.verify(data), /Incomplete/);
+  assert.throws(() => engine.action(id, 'approve', gate, '', 1), /verification/);
+  await engine.verify(data);
+  engine.action(id, 'revise', gate, 'Revise the patch.', 1);
+  await until(run, 'waiting');
+  assert.equal(run.results[gate].attempt, 2);
+  assert.equal(run.results[gate].verification, undefined);
+  await assert.rejects(engine.verify(data), /Stale/);
+  assert.throws(() => engine.action(id, 'approve', gate, '', 2), /verification/);
+  assert.equal(calls, 2);
+});
 
 async function until(run, status) {
   const end = Date.now() + 3000;

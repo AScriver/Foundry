@@ -1,5 +1,11 @@
 import { ancestorIds, graphIssues } from './graph.mjs';
 
+export function verifiedPatch(result, patchId, sourceRevision) {
+  return result?.passed === true && result.built === true && result.skipped === 0 &&
+    Number.isSafeInteger(result.tests) && result.tests > 0 &&
+    result.patchId === patchId && result.sourceRevision === sourceRevision;
+}
+
 export const checks = {
   changes: ['Patch integrity', 'Require a change and check the diff for whitespace errors.'],
   syntax: ['JavaScript syntax', 'Parse changed JS, MJS and CJS files with Node.'],
@@ -208,6 +214,100 @@ export function routedTemplate() {
   return f;
 }
 export const defaultConfig = () => structuredClone({ revision: 1, agents: starterAgents, factories: [example] });
+
+export const quickCoverage = 'Quick checks do not establish full coverage: the hard-link fixture in test/nodes.test.mjs needs filesystem writes, opt-in Codex sandbox tests need FOUNDRY_TEST_SANDBOX=1, and no UI build or browser QA runs. Full verification builds and requires all tests with zero skips. Browser QA remains manual.';
+
+export function setWorkspace(draft, source, ref) {
+  const f = structuredClone(draft);
+  const oldSource = f.source;
+  f.source = source;
+  f.ref = source ? ref.trim() : '';
+  const first = f.layers[0].nodes[0];
+  const bundled = example.layers[0].nodes[0];
+  if (!source) {
+    if (f.fullVerification) f.fullVerification = false;
+    if (oldSource && !first.brief && !first.criteria)
+      Object.assign(first, { brief: bundled.brief, criteria: bundled.criteria });
+    return f;
+  }
+  if (first.brief === bundled.brief) first.brief = '';
+  if (first.criteria === bundled.criteria) first.criteria = '';
+  for (const n of allNodes(f)) {
+    if (n.type !== 'check') continue;
+    const wasSample = !oldSource && n.checks.includes('scenario');
+    // Never assume a Git project uses the bundled example's JS/Node stack.
+    n.checks = n.checks.filter((c) => c !== 'scenario' && !(wasSample && ['syntax', 'tests'].includes(c)));
+    if (!n.checks.length) n.checks = ['changes'];
+    if (wasSample && n.name === 'Test suite' && n.checks.length === 1 && n.checks[0] === 'changes')
+      n.name = 'Patch integrity';
+  }
+  return f;
+}
+
+const quickSuites = ['test/metrics.test.mjs', 'test/benchmarks.test.mjs'];
+// Reviewed for read-only execution. Don't assume a newly discovered test
+// is safe to run without writable fixtures, or execute it during setup.
+const readOnlySuites = [...quickSuites, 'test/meter.test.mjs', 'test/codex.test.mjs'];
+
+function compatibleSuite(argv, suites) {
+  if (argv?.[0] !== 'node') return false;
+  // Preserve the existing self-hosted project's broader sandbox suite.
+  if (argv.length === 4 && argv[1] === '--test' && argv[3] === 'test/*.test.mjs' &&
+    argv[2] === '--test-skip-pattern=^paths outside the snapshot, links and non-text inputs stop the check even for negative rules$' &&
+    quickSuites.every((file) => suites.includes(file))) return true;
+  let runner = false;
+  for (let i = 1; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === '--test') runner = true;
+    else if (arg === '--test-reporter') {
+      if (!/^(tap|spec|dot|junit)$/.test(argv[++i])) return false;
+    } else if (arg === '--test-isolation') {
+      if (argv[++i] !== 'none') return false;
+    } else if (arg === '--test-concurrency' || arg === '--test-timeout') {
+      if (!/^[1-9]\d*$/.test(argv[++i])) return false;
+    } else if (arg === '--test-isolation=none' ||
+      /^--test-reporter=(tap|spec|dot|junit)$/.test(arg) ||
+      /^--test-(concurrency|timeout)=[1-9]\d*$/.test(arg)) continue;
+    else return runner && argv.slice(i).every((file) => {
+      const name = file.replaceAll('\\', '/').replace(/^\.\//, '');
+      return readOnlySuites.includes(name) && suites.includes(name);
+    });
+  }
+  return false;
+}
+
+function insertQuickCheck(factory) {
+  const index = factory.layers.findLastIndex((layer) => layer.nodes[0]?.type === 'gate');
+  const at = index < 0 ? factory.layers.length - 1 : index;
+  const next = factory.layers[at].nodes[0];
+  const used = new Set([...factory.layers, ...allNodes(factory)].map((item) => item.id));
+  let id = 'quickChecks';
+  for (let i = 2; used.has(id) || used.has(id + 'Layer'); i++) id = 'quickChecks' + i;
+  const node = { id, type: 'check', name: 'Foundry quick checks', checks: [] };
+  if (factory.edges) {
+    if (next.join) node.join = next.join;
+    for (const edge of factory.edges) if (edge.to === next.id) edge.to = id;
+    factory.edges.push({ from: id, to: next.id, when: 'success' });
+  }
+  factory.layers.splice(at, 0, { id: id + 'Layer', name: 'Verification', nodes: [node] });
+}
+
+export function configureFoundry(draft, { source, ref, suites = readOnlySuites }) {
+  const factory = setWorkspace(draft, source, ref);
+  factory.fullVerification = factory.requireApproval = true;
+  if (!allNodes(factory).some((node) => node.type === 'check')) insertQuickCheck(factory);
+  for (const node of allNodes(factory)) {
+    if (node.type !== 'check') continue;
+    const compatible = node.checks.includes('command') && compatibleSuite(node.argv, suites);
+    node.checks = ['changes', 'syntax', 'command'];
+    if (!compatible) {
+      ensure(quickSuites.every((file) => suites.includes(file)), 'Foundry quick tests are missing from this branch.');
+      node.argv = ['node', '--test', ...quickSuites];
+    }
+    if (node.name === 'Patch integrity') node.name = 'Foundry quick checks';
+  }
+  return factory;
+}
 export const allNodes = (factory) => factory.layers.flatMap((layer) => layer.nodes);
 export const byId = (list, id) => list.find((item) => item.id === id);
 
@@ -349,6 +449,10 @@ function validateFactoryOptions(f) {
         (!f.reviewReserve || f.reviewReserve < f.tokenBudget),
       'Review reserve must be zero or a positive integer below the token budget.',
     );
+  if (f.fullVerification !== undefined) {
+    ensure(typeof f.fullVerification === 'boolean', 'Choose whether to require full verification.');
+    ensure(!f.fullVerification || f.source, 'Full verification requires a local Git project.');
+  }
   if (f.requireApproval !== undefined)
     ensure(typeof f.requireApproval === 'boolean', 'Choose whether approval is mandatory.');
   if (f.lessons !== undefined) {

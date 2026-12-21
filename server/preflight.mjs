@@ -3,6 +3,7 @@ import { mkdtemp, open, readFile, realpath, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { allNodes, checks, programs } from '../shared/blueprint.mjs';
+import { isSelfProject } from './self-project.mjs';
 import {
   inspectWorkspace,
   prepareWorkspace,
@@ -282,7 +283,7 @@ async function runBaseline(cwd, report, signal) {
 }
 
 /** Scan a disposable checkout, never a developer's working tree. */
-export async function preflight(factory, { baseline = false, signal, expectedRevision } = {}) {
+export async function preflight(factory, { baseline = false, signal, expectedRevision, installation, runRoot } = {}) {
   signal?.throwIfAborted();
   const root = await realpath(tmpdir());
   let dir;
@@ -290,8 +291,12 @@ export async function preflight(factory, { baseline = false, signal, expectedRev
     if (factory.source) {
       if (!path.isAbsolute(factory.source) || /^[\\/]{2}/.test(factory.source))
         throw new Error('Use an absolute local Git repository path.');
-      requireOutsideSource(await realpath(factory.source), root);
+      const source = await realpath(factory.source);
+      requireOutsideSource(source, root);
+      if (runRoot) requireOutsideSource(source, await realpath(runRoot));
     }
+    if (factory.fullVerification && !await isSelfProject({ installation, source: factory.source }))
+      throw new Error('Full verification requires a linked worktree of this Foundry installation.');
     dir = await mkdtemp(path.join(root, 'foundry-preflight-'));
     const { cwd } = await prepareWorkspace(dir, factory.source, signal, factory.ref, expectedRevision);
     const report = await preflightWorkspace(cwd, factory, signal);
