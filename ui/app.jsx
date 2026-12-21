@@ -463,7 +463,9 @@ function App() {
           {target && (
             <Toggle
               label="Return to developer"
-              hint={`Automatic repairs exhausted. Send ${target.review.name}’s findings to ${target.writer.name} for one more attempt, then rerun checks, review and approvals within the existing budget.`}
+              hint={target.review.type === 'check'
+                ? 'A command that passed on the baseline is blocked by the environment. Describe a specific code correction below. The developer receives your note, then the same checks run again.'
+                : `Automatic repairs exhausted. Send ${target.review.name}’s findings to ${target.writer.name} for one more attempt, then rerun checks, review and approvals within the existing budget.`}
               value={!!manual}
               set={(enabled) => open({ ...modal, returnToDeveloper: enabled ? {
                 reviewId: target.review.id, attempt: target.attempt, patchId: run.checkpoint, reason: '',

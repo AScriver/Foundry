@@ -1968,3 +1968,50 @@ test('a delayed decision for a previous gate cannot approve a subsequent gate in
   engine.action(run.id, 'reject', run.gate);
   await until(run, 'rejected');
 });
+
+test('an operator may return a new setup failure with a passing baseline; the same check must pass', async (t) => {
+  const writers = [];
+  let calls = 0;
+  const { engine, request } = await fixture(t, {
+    managedWorkspace: true,
+    prepareWorkspace: async (dir) => {
+      const cwd = join(dir, 'workspace');
+      await mkdir(cwd);
+      await writeFile(join(dir, 'baseline'), 'test');
+      return { cwd, revision: 'frozen' };
+    },
+    runUtility: async () => ({ branch: 'no', text: 'code' }),
+    runCodex: async ({ access, prompt }) => {
+      if (access === 'workspace-write') writers.push(prompt);
+      return { text: 'PASS', usage: tokens(1) };
+    },
+    createPatch: async () => 'patch ' + writers.length,
+    runCheck: async (_, name) => {
+      if (name === 'command' && ++calls === 1)
+        throw Object.assign(new Error('Fixture write denied.'), { repairable: false });
+      return 'ok';
+    },
+  });
+  const factory = routedTemplate();
+  const node = allNodes(factory).find(n => n.id === 'tests');
+  node.checks = ['changes', 'command'];
+  node.argv = ['node', '--test', 'test/example.test.mjs'];
+  const baseline = { status: 'passed', results: [{ ok: true, nodeId: node.id, check: 'command', argv: node.argv }] };
+  const run = engine.start({ ...request, baseline, snapshot: { factory, agents: engine.config.agents, revision: request.revision } });
+  await until(run, 'failed');
+  assert.equal(run.repairs, 0);
+  assert.equal(writers.length, 1);
+  assert.equal(developerReturn({ ...run, baseline: undefined }), undefined);
+  assert.equal(developerReturn({ ...run, baseline: { status: 'passed', results: [] } }), undefined);
+  assert.equal(developerReturn(run).review.id, node.id);
+  const reason = 'Move the fixture to a temp directory.';
+  const retried = engine.retry(run.id, { returnToDeveloper: { reason, reviewId: node.id, attempt: 1, patchId: run.checkpoint } });
+  await until(retried, 'waiting');
+  assert(writers[1].includes(reason));
+  assert.equal(calls, 2);
+  assert.equal(retried.results.review.status, 'completed');
+  assert.equal(retried.results.tests.status, 'completed');
+  assert.equal(retried.repairs, 0);
+  engine.action(run.id, 'reject', retried.gate);
+  await until(retried, 'rejected');
+});

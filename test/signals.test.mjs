@@ -20,6 +20,18 @@ test('signals are deterministic, privacy-preserving and separate filtered attemp
   r.results.w.usage.input_tokens=null;
   assert(improvementSignals(r).some(t=>t.kind==='telemetry'));
 });
+test('an environment error is not evidence of a failed baseline', () => {
+  const r = fixture();
+  r.results.w.failureClass = 'environment';
+  const setup = () => improvementSignals(r).find(s => s.kind === 'setup');
+  assert.doesNotMatch(setup().evidence, /baseline/i);
+  r.baseline = { status: 'passed' };
+  assert.match(setup().evidence, /baseline passed/i);
+  assert.doesNotMatch(JSON.stringify(setup()), /baseline failure|failed baseline|private/i);
+  r.baseline.status = 'failed';
+  r.results.w.failureClass = 'existing';
+  assert.match(setup().evidence, /matched.*baseline/i);
+});
 test('preview, unfinished and stopped runs do not suggest work',()=>{
   const r=fixture();
   for(const delta of [{mode:'preview'},{finished:null},{status:'stopped'}])assert.deepEqual(improvementSignals({...r,...delta}),[]);

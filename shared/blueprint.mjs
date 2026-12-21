@@ -322,15 +322,26 @@ export function developerReturn(run) {
       !run.files?.some((file) => file.kind === 'patch' && file.diagnostic)) return;
   const factory = run.factory;
   const limit = factory.maxRepairs ?? 1;
-  if (!factory.repair || !limit || run.repairs !== limit || (factory.tokenBudget && run.usagePartial)) return;
+  if (!factory.repair || !limit || (factory.tokenBudget && run.usagePartial)) return;
   const failures = allNodes(factory).filter((node) => run.results[node.id]?.status === 'failed');
   const review = failures[0];
   if (failures.length !== 1 || !factory.layers[run.step]?.nodes.includes(review) ||
-      review.type !== 'agent' || !review.review || byId(run.agents, review.agentId)?.access !== 'read-only') return;
+      !Number.isInteger(run.results[review.id]?.attempt)) return;
   const result = run.results[review.id];
-  const verdict = result.textTruncated ? result.verdict : reviewVerdict(result.text || '');
-  if (!result.repairable || verdict !== 'REVISE' || !Number.isInteger(result.attempt)) return;
-  if (result.verdict !== undefined && result.verdict !== verdict) return;
+  if (review.type === 'check') {
+    // A new test can request a write the sandbox forbids. A passing baseline
+    // makes an explicit code correction plausible, never automatic.
+    if (!review.repairTo || result.failureClass !== 'environment' || run.baseline?.status !== 'passed' ||
+        !review.checks.includes('command') || !run.baseline.results?.some((prior) =>
+          prior.ok === true && prior.nodeId === review.id && prior.check === 'command' &&
+          JSON.stringify(prior.argv) === JSON.stringify(review.argv))) return;
+  } else {
+    if (run.repairs !== limit || review.type !== 'agent' || !review.review ||
+        byId(run.agents, review.agentId)?.access !== 'read-only') return;
+    const verdict = result.textTruncated ? result.verdict : reviewVerdict(result.text || '');
+    if (!result.repairable || verdict !== 'REVISE') return;
+    if (result.verdict !== undefined && result.verdict !== verdict) return;
+  }
   const writer = review.repairTo ? byId(allNodes(factory), review.repairTo) : factory.layers[run.step - 1]?.nodes[0];
   if (writer?.type !== 'agent' || byId(run.agents, writer.agentId)?.access !== 'workspace-write' ||
       run.results[writer.id]?.status !== 'completed') return;

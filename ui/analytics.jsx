@@ -19,6 +19,7 @@ import {
 import { analyzeRuns, compareVariants, variantId, compareQuality } from '../shared/metrics.mjs';
 import { api, duration, IconButton, Problem, stamp, Status, time } from './common';
 import './analytics.css';
+import { Improvements } from './improvements';
 
 const number = (n) => (Number.isFinite(n) ? n.toLocaleString(undefined, { maximumFractionDigits: 1 }) : '—');
 const percent = (n) => (Number.isFinite(n) ? number(100 * n) + '%' : '—');
@@ -612,7 +613,7 @@ export function Analytics({ config, select, onLearn, onReplay, onCases }) {
   const [error, setError] = useState(''),
     [refresh, reload] = useState(0),
     [busy, setBusy] = useState(false);
-  const [compare, setCompare] = useState(false);
+  const [tab, setTab] = useState('overview');
   useEffect(() => {
     let ignore = false,
       timer;
@@ -650,7 +651,7 @@ export function Analytics({ config, select, onLearn, onReplay, onCases }) {
             <p>Inspect outcomes and test improvements against earlier runs.</p>
           </div>
           <div className="an-actions">
-            {compare && (
+            {tab === 'compare' && (
               <button type="button" onClick={() => onCases(factory)}>
                 <FlaskConical />
                 Test cases
@@ -663,7 +664,7 @@ export function Analytics({ config, select, onLearn, onReplay, onCases }) {
                   aria-pressed={mode === key}
                   onClick={() => {
                     setMode(key);
-                    setCompare(false);
+                    setTab('overview');
                   }}
                 >
                   {key === 'live' ? 'Live runs' : 'Previews'}
@@ -680,14 +681,19 @@ export function Analytics({ config, select, onLearn, onReplay, onCases }) {
         </header>
         <div className="an-line an-toolbar">
           <div className="an-tabs">
-            <button aria-pressed={!compare} onClick={() => setCompare(false)}>
+            <button aria-pressed={tab === 'overview'} onClick={() => setTab('overview')}>
               <BarChart3 />
               Overview
             </button>
             {live && (
-              <button aria-pressed={compare} onClick={() => setCompare(true)}>
+              <button aria-pressed={tab === 'compare'} onClick={() => setTab('compare')}>
                 <GitCompareArrows />
                 Compare revisions
+              </button>
+            )}
+            {live && (
+              <button aria-pressed={tab === 'improvements'} onClick={() => setTab('improvements')}>
+                Improvements
               </button>
             )}
           </div>
@@ -707,7 +713,10 @@ export function Analytics({ config, select, onLearn, onReplay, onCases }) {
           </p>
         )}
         {!records && !error && <p>Reading run history…</p>}
-        {records && !data.runs.length && (
+        {tab === 'improvements' && (
+          <Improvements {...{ config, select, factory, refresh }} />
+        )}
+        {tab !== 'improvements' && records && !data.runs.length && (
           <section className="an-card an-empty">
             <BarChart3 size={28} />
             <h3>No finished {live ? 'live runs' : 'previews'} here yet</h3>
@@ -719,9 +728,9 @@ export function Analytics({ config, select, onLearn, onReplay, onCases }) {
             {data.excluded > 0 && <small>{count(data.excluded, 'run')} unfinished, stopped or interrupted.</small>}
           </section>
         )}
-        {data.runs.length > 0 && (
+        {tab !== 'improvements' && data.runs.length > 0 && (
           <>
-            {compare ? (
+            {tab === 'compare' ? (
               <Benchmark key={factory} runs={data.runs} select={select} onReplay={onReplay} config={config} />
             ) : (
               <>

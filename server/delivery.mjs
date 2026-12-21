@@ -112,10 +112,54 @@ export async function readIssue(url, run = command) {
   );
   return { brief: (data.title + '\n\n' + (data.body || '')).trim().slice(0, 12000), url: data.url };
 }
+export class StaleCandidateError extends Error {}
+
+async function branchTip(source, branch) {
+  validBranch(branch);
+  const ref = 'refs/heads/' + branch;
+  const rows = await gitAt(source, ['for-each-ref', '--format=%(refname) %(objectname)', ref]);
+  return rows.split('\n').find(row => row.startsWith(ref + ' '))?.split(' ')[1];
+}
+
 export class Delivery {
-  constructor(engine) {
+  constructor(engine, workspace = { resolveSource, createPatch }) {
     this.engine = engine;
+    this.workspace = workspace;
     this.busy = new Set();
+  }
+  receipt(id) {
+    const file = join(this.engine.root, 'runs', id, 'delivery.json');
+    return existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : {};
+  }
+  saveReceipt(id, receipt) {
+    const file = join(this.engine.root, 'runs', id, 'delivery.json');
+    writeFileSync(file + '.tmp', JSON.stringify(receipt, null, 2));
+    renameSync(file + '.tmp', file);
+  }
+  async reconcile(id, source, receipt) {
+    const { pending } = receipt;
+    const tip = await branchTip(source, pending.branch);
+    // A different tip is ambiguous. Keep the intent rather than authorizing
+    // another branch or claiming an unrelated commit as our own.
+    ensure(!tip || tip === pending.commit, 'Local branch differs from the pending delivery.');
+    if (tip) Object.assign(receipt, pending);
+    delete receipt.pending;
+    this.saveReceipt(id, receipt);
+    return !!tip;
+  }
+  async recoverPending() {
+    for (const { id } of this.engine.history) {
+      if (this.busy.has(id)) continue;
+      this.busy.add(id);
+      try {
+        const receipt = this.receipt(id);
+        if (receipt.pending) await this.reconcile(id, this.engine.get(id).factory.source, receipt);
+      } catch (error) {
+        console.error('Cannot reconcile delivery for ' + id + ': ' + error.message);
+      } finally {
+        this.busy.delete(id);
+      }
+    }
   }
   async perform({ id, action, branch, title, body, base, repository, patchId }) {
     ensure(!this.busy.has(id), 'Another delivery action is in progress.');
@@ -163,13 +207,9 @@ export class Delivery {
           result.decision.attempt === result.attempt,
         'Approval does not match the final gate and attempt. Review the patch again.',
       );
-      const dir = join(this.engine.root, 'runs', id),
-        file = join(dir, 'delivery.json');
-      const receipt = existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : {};
-      const save = () => {
-        writeFileSync(file + '.tmp', JSON.stringify(receipt, null, 2));
-        renameSync(file + '.tmp', file);
-      };
+      const dir = join(this.engine.root, 'runs', id);
+      const receipt = this.receipt(id);
+      const save = () => this.saveReceipt(id, receipt);
       if (action === 'inspect') {
         const remote = await origin(source).catch(() => null);
         const suggestedTarget = await suggestedBase(source, r.factory.ref);
@@ -186,18 +226,19 @@ export class Delivery {
       }
       ensure(patchId === fingerprint, 'Patch changed. Inspect delivery again.');
       if (action === 'branch') {
+        ensure(!receipt.pending, 'A local branch is awaiting reconciliation.');
         ensure(!receipt.commit, 'A local branch was already created for this run.');
         validBranch(branch);
         validText(title, 'Commit summary', 190);
         ensure(branch.startsWith('foundry/'), 'Use the foundry/ namespace.');
-        ensure(
-          (await resolveSource(source, r.factory.ref || 'HEAD')) === r.sourceRevision,
-          'The selected source moved. Start a new run instead of applying to an unknown base.',
-        );
-        ensure(
-          (await createPatch(r.workspace)) === patch,
-          'The reviewed working copy no longer matches the patch.',
-        );
+        const revision = await this.workspace.resolveSource(source, r.factory.ref || 'HEAD')
+          .catch(() => { throw new StaleCandidateError('Cannot verify the selected source revision.'); });
+        if (revision !== r.sourceRevision)
+          throw new StaleCandidateError('The selected source moved. Start a new run instead of applying to an unknown base.');
+        const currentPatch = await this.workspace.createPatch(r.workspace)
+          .catch(() => { throw new StaleCandidateError('Cannot verify the reviewed working copy.'); });
+        if (currentPatch !== patch)
+          throw new StaleCandidateError('The reviewed working copy no longer matches the patch.');
         const index = join(dir, 'delivery-' + randomUUID());
         const settings = { env: { GIT_INDEX_FILE: index, GIT_NO_REPLACE_OBJECTS: '1' } };
         try {
@@ -221,14 +262,17 @@ export class Delivery {
             ],
             settings,
           );
-          // Create only: an empty expected old value prevents clobbering any existing branch.
-          await gitAt(source, ['update-ref', 'refs/heads/' + branch, commit, '']);
-          Object.assign(receipt, { branch, commit, patchId, created: new Date().toISOString() });
+          ensure(!await branchTip(source, branch), 'Local branch already exists.');
+          receipt.pending = { branch, commit, patchId, created: new Date().toISOString() };
           save();
-          ensure(
-            (await gitAt(source, ['rev-parse', '--verify', 'refs/heads/' + branch])) === commit,
-            'Branch readback failed.',
-          );
+          try {
+            // Create only, even if another process raced the pre-check.
+            await gitAt(source, ['update-ref', 'refs/heads/' + branch, commit, '']);
+          } catch (error) {
+            if (!await this.reconcile(id, source, receipt)) throw error;
+            return receipt;
+          }
+          ensure(await this.reconcile(id, source, receipt), 'Branch readback failed.');
           return receipt;
         } finally {
           await rm(index, { force: true });

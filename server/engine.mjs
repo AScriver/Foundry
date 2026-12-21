@@ -27,6 +27,7 @@ import { edgesFor, incomingFor } from '../shared/graph.mjs';
 import { cleanUsage, rejectedBeforeDispatch } from '../shared/metrics.mjs';
 import { prepareWorkspace, runCheck, createPatch } from './workspace.mjs';
 import { runCodex } from './codex.mjs';
+import { fixtureRepair } from './fixture-rule.mjs';
 import { classifyCheck } from './baselines.mjs';
 import { preflightWorkspace } from './preflight.mjs';
 import { isSelfProject } from './self-project.mjs';
@@ -288,7 +289,7 @@ export class FactoryEngine {
     if (returnToDeveloper !== undefined) {
       ensure(tokenBudget === undefined && reason === undefined, 'Cannot combine a developer return with a budget change.');
       const target = developerReturn(r);
-      ensure(target && this.services.managedWorkspace, 'No exhausted independent review is eligible for return.');
+      ensure(target && this.services.managedWorkspace, 'No exhausted independent review or matching setup check is eligible for return.');
       ensure(returnToDeveloper?.reviewId === target.review.id && returnToDeveloper.attempt === target.attempt &&
         returnToDeveloper.patchId === r.checkpoint, 'Stale review or checkpoint. Reload the failed run.');
       validText(returnToDeveloper.reason, 'Reason for developer return', 1000);
@@ -633,7 +634,7 @@ class Job {
         return {
           to: target.id,
           fromIds: feedback.map(({ n }) => n.id),
-          message: clip(feedback.map(({ n, error }) => n.name + ': ' + error.message).join('\n')),
+          message: clip(feedback.map(({ n, error }) => n.name + ': ' + (error.fixtureAdvice ?? error.message)).join('\n')),
           time: now(),
           attempt: r.results[target.id].attempt + 1,
         };
@@ -695,12 +696,14 @@ class Job {
           r.feedback.push({
             to: manual.writerId, fromIds: [review.id], time: now(),
             attempt: r.results[manual.writerId].attempt + 1,
-            message: review.name + ': ' + r.results[review.id].text,
+            message: review.type === 'check'
+              ? review.name + ' failed after a passing baseline. Keep permissions and checks intact. Operator instructions: ' + manual.reason
+              : review.name + ': ' + r.results[review.id].text,
           });
         }
         this.verifyingBudget = false;
         this.invalidate(i);
-        if (manual) this.log('Engine', 'Operator returned review to developer: ' + manual.reason, 'warn');
+        if (manual) this.log('Engine', 'Operator returned work to developer: ' + manual.reason, 'warn');
       } else
         this.log(
           'Engine',
@@ -1134,6 +1137,25 @@ class Job {
         } catch (e) {
           const classification = classifyCheck(r.baseline, n, check, e);
           result.failureClass = classification;
+          // Keep setup failures non-repairable by default. Only the metered
+          // self-hosting profile can spend an already configured repair on
+          // a new fixture, once per run and against the same pinned checkout.
+          if (classification === 'environment' && check === 'command' && r.mode === 'live' &&
+              r.factory.fullVerification && r.budgetLimit && r.factory.repair && n.repairTo &&
+              !r.fixtureRepairUsed && r.repairs < this.maxRepairs && r.sourceRevision === r.expectedRevision &&
+              r.sourceRevision && r.checkpoint && r.tokensRemaining > (r.factory.reviewReserve || 0)) {
+            const patch = await this.s.createPatch(this.cwd, signal);
+            if (digest(patch) === r.checkpoint) {
+              const advice = fixtureRepair({ error: e, patch, cwd: this.cwd, node: n, baseline: r.baseline, check });
+              if (advice && !r.fixtureRepairUsed) {
+                r.fixtureRepairUsed = true;
+                result.fixtureRepair = true;
+                result.failureClass = 'regression';
+                log(name + ' · new test writes to the read-only checkout. Returning to writer once.', 'warn');
+                throw Object.assign(new Error(name + ': ' + e.message), { repairable: true, fixtureAdvice: advice });
+              }
+            }
+          }
           const note = {
             existing: 'identical to baseline',
             regression: 'passed on baseline',

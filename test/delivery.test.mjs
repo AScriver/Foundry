@@ -189,6 +189,53 @@ test('local delivery creates exactly the reviewed Git tree without disturbing a 
   assert.equal(await git('branch', '--list', 'foundry/*'), request.branch);
 });
 
+test('restart reconciles a created ref after interruption before the final receipt', async t => {
+  const { engine, delivery, request, git } = await fixture(t);
+  const save = delivery.saveReceipt.bind(delivery);
+  delivery.saveReceipt = (id, receipt) => {
+    if (receipt.commit) throw Error('simulated interruption');
+    save(id, receipt);
+  };
+  await assert.rejects(delivery.perform(request), /simulated interruption/);
+  const { pending } = delivery.receipt(request.id);
+  assert.equal(pending.commit, await git('rev-parse', 'refs/heads/' + request.branch));
+  assert.equal(pending.patchId, request.patchId);
+  const restarted = new Delivery(engine);
+  engine.history = [{ id: request.id }];
+  await restarted.recoverPending();
+  assert.deepEqual(restarted.receipt(request.id), pending);
+  await assert.rejects(restarted.perform({ ...request, branch: 'foundry/duplicate' }), /already created/);
+  assert.equal(await git('branch', '--list', 'foundry/*'), request.branch);
+});
+
+test('restart preserves the intent and blocks replay when the branch moved', async t => {
+  const { engine, delivery, request, git, run } = await fixture(t);
+  engine.history = [{ id: request.id }];
+  const pending = await delivery.perform(request);
+  delivery.saveReceipt(request.id, { pending });
+  await git('update-ref', 'refs/heads/' + request.branch, run.sourceRevision, pending.commit);
+
+  const restarted = new Delivery(engine);
+  const log = t.mock.method(console, 'error', () => {});
+  await restarted.recoverPending();
+  assert.match(log.mock.calls[0].arguments[0], /differs from the pending delivery/);
+  assert.deepEqual(restarted.receipt(request.id), { pending });
+  await assert.rejects(restarted.perform({ ...request, branch: 'foundry/replay' }), /awaiting reconciliation/);
+  assert.equal(await git('rev-parse', request.branch), run.sourceRevision);
+  assert.equal(await git('branch', '--list', 'foundry/*'), request.branch);
+});
+
+test('restart without a created ref permits retry but never creates a branch itself', async t => {
+  const { engine, delivery, request, git, run } = await fixture(t);
+  engine.history = [{ id: request.id }];
+  delivery.saveReceipt(request.id, { pending: { branch: request.branch, commit: run.sourceRevision, patchId: request.patchId } });
+  const restarted = new Delivery(engine);
+  await restarted.recoverPending();
+  assert.deepEqual(restarted.receipt(request.id), {});
+  assert.equal(await git('branch', '--list', 'foundry/*'), '');
+  assert.equal((await restarted.perform(request)).branch, request.branch);
+});
+
 test('delivery rejects an unapproved run, stale patch, invalid branch, altered scratch files and changed base', async (t) => {
   const { delivery, request, run, inspect, git } = await fixture(t);
   for (const [key, value] of [

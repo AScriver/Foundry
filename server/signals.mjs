@@ -49,10 +49,16 @@ export function improvementSignals(run) {
       'Make repeated work easier to investigate in Foundry. Surface the earliest failed verification and the subsequent recovery on one run timeline.',
       'Include failed and successful attempts, label unresolved steps, preserve independent verification and approval, and test multiple retries. Never display raw command content by default.');
   }
-  if (steps.some((a) => a.reason === 'environment' || a.reason === 'existing')) {
+  const environment = steps.some(a => a.reason === 'environment');
+  const existing = steps.some(a => a.reason === 'existing');
+  if (environment || existing) {
+    const evidence = [];
+    if (environment) evidence.push('A verification attempt reported an environment issue.');
+    if (run.baseline?.status === 'passed') evidence.push('The recorded baseline passed.');
+    else if (existing) evidence.push('A check failure matched a recorded baseline failure.');
     add('setup', 'Catch incompatible project checks earlier',
-      'A verification step reported a setup or existing-baseline failure.',
-      'Use the cited baseline failure to improve Foundry’s preflight diagnostics without weakening any checks.',
+      evidence.join(' '),
+      'Investigate the cited verification results and improve Foundry’s preflight diagnostics without weakening any checks.',
       'Reproduce on an isolated test project. Distinguish missing setup from a regression. Include regression tests and preserve required verification.');
   }
   if (m.waitMs >= 120000 && m.waitMs > m.workMs) {

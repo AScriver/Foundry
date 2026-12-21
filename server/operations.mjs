@@ -31,6 +31,13 @@ export class Operations {
     mkdirSync(this.versions, { recursive: true });
     this.items = existsSync(this.queueFile) ? read(this.queueFile) : [];
     this.running = false;
+    // A run may have reached disk before dispatch removed its queue entry.
+    const dispatched = new Set(engine.history?.map(run => run.queuedId).filter(Boolean));
+    const pending = this.items.filter(item => !dispatched.has(item.id));
+    if (pending.length !== this.items.length) {
+      this.items = pending;
+      this.persist();
+    }
     for (const item of this.items)
       if (item.dispatching) {
         item.blocked = 'The server stopped during dispatch. Check run history before trying again.';
@@ -192,6 +199,7 @@ export class Operations {
     else if (this.items.every((i) => i.blocked)) this.running = false;
   }
   dispatch(item) {
+    ensure(!this.engine.history?.some(run => run.queuedId === item.id), 'This entry already has a run.');
     ensure(this.canDispatch(item), 'Another task is using this project or the worker is busy. Finish it first.');
     item.dispatching = true;
     this.persist();
@@ -208,6 +216,8 @@ export class Operations {
     } catch (e) {
       item.dispatching = false;
       item.blocked = e.message;
+      if (this.engine.history?.some(record => record.queuedId === item.id))
+        this.items = this.items.filter(i => i !== item);
       this.running = false;
     }
     this.persist();

@@ -7,6 +7,7 @@ import { FactoryEngine } from './engine.mjs';
 import { detectCodex } from './codex.mjs';
 import { ensure } from '../shared/blueprint.mjs';
 import { Operations, userTask } from './operations.mjs';
+import { Improvements } from './improvements.mjs';
 import { Delivery, readIssue } from './delivery.mjs';
 import { preflight } from './preflight.mjs';
 import { selfProject } from './self-project.mjs';
@@ -40,7 +41,7 @@ const mime = {
   '.woff2': 'font/woff2',
   '.woff': 'font/woff',
 };
-let engine, operations, delivery, loop;
+let engine, operations, delivery, improvements, loop;
 async function body(req) {
   ensure(req.headers['content-type'] === 'application/json', 'Expected JSON.');
   let data = '';
@@ -77,6 +78,7 @@ const server = createServer(async (req, res) => {
     if (req.method === 'GET') {
       if (path === '/api/health') return send({ app: 'foundry-local', version: 1 });
       if (path === '/api/metrics') return send(engine.history.map(metrics));
+      if (path === '/api/improvements') return send(improvements.list());
       if (path === '/api/queue') return send(operations.state());
       if (path === '/api/versions') return send(operations.listVersions());
       if (/^\/api\/versions\/\d+$/.test(path)) return send(operations.version(Number(path.split('/').at(-1))));
@@ -121,6 +123,7 @@ const server = createServer(async (req, res) => {
       if (req.headers['x-foundry'] !== nonce || req.headers.origin !== origin)
         return send({ error: 'Reload Foundry to reconnect.' }, 403);
       const data = await body(req);
+      if (path === '/api/improvements') return send(await improvements.act(data));
       if (path === '/api/self-project') {
         const factory = engine.config.factories.find((f) => f.id === data.factoryId);
         const target = await selfProject({ installation: base, source: factory?.source });
@@ -132,7 +135,7 @@ const server = createServer(async (req, res) => {
       if (path === '/api/runs') return send(engine.start({ ...userTask(data), baseline: recordedBaseline(data) }));
       if (path === '/api/action')
         return send(await engine.action(data.id, data.action, data.gate, data.comment, data.attempt));
-      if (path === '/api/retry') return send(await engine.retryRequest(data));
+      if (path === '/api/retry') return send(await improvements.retryRequest(data));
       if (path === '/api/queue')
         return send(
           data.action === 'add'
@@ -155,7 +158,11 @@ const server = createServer(async (req, res) => {
         return send(report);
       }
       if (path === '/api/issue') return send(await readIssue(data.url));
-      if (path === '/api/delivery') return send(await delivery.perform(data));
+      if (path === '/api/delivery') {
+        ensure(data.action === 'inspect' || !improvements.tracks(engine.get(data.id).queuedId),
+          'Promote improvement runs to local branches in Analytics → Improvements.');
+        return send(await delivery.perform(data));
+      }
       if (path === '/api/shutdown') {
         ensure(!engine.active && !engine.parked.size, 'Finish or stop current runs before closing Foundry.');
         ensure(!delivery.busy.size, 'Wait for the current delivery operation.');
@@ -177,7 +184,14 @@ server.listen(port, '127.0.0.1', () => {
   engine = new FactoryEngine(join(base, '.local'), { installation: base });
   operations = new Operations(engine);
   delivery = new Delivery(engine);
+  void delivery.recoverPending();
+  improvements = new Improvements(engine, operations, delivery, base);
   loop = setInterval(() => {
+    try {
+      improvements.scan();
+    } catch (e) {
+      console.error(e.message);
+    }
     try {
       operations.tick();
     } catch (e) {
