@@ -316,6 +316,10 @@
   display: block;
   margin-top: 3px;
 }
+.an-revision {
+  min-width: 0;
+  max-width: 100%;
+}
 .an-usage td .an-coverage {
   color: #edbd76;
 }

@@ -108,6 +108,7 @@ export function summarizeRun(r) {
       if (node.type === 'agent' && rejectedBeforeDispatch(step)) {
         attempt.budgetRejected = true;
       } else if (node.type === 'agent' && r.mode === 'live') {
+        if (validTokens(step.commandsUsed)) attempt.commandsUsed = step.commandsUsed;
         const usage = cleanUsage(step.usage);
         if (usage?.input_tokens != null && usage.output_tokens != null) {
           attempt.tokens = usage.input_tokens + usage.output_tokens;
@@ -268,6 +269,8 @@ function rankAgentUsage(runs) {
           runId: run.id,
           attempts: 0,
           measured: 0,
+          commandsUsed: null,
+          commandsMeasured: 0,
           tokens: null,
           cached: null,
           partial: false,
@@ -276,6 +279,10 @@ function rankAgentUsage(runs) {
       const row = groups.get(key);
       for (const attempt of dispatched) {
         row.attempts++;
+        if (validTokens(attempt.commandsUsed)) {
+          row.commandsUsed = (row.commandsUsed ?? 0) + attempt.commandsUsed;
+          row.commandsMeasured++;
+        }
         if (attempt.usagePartial) row.usagePartial = row.cachePartial = row.partial = true;
         if (finite(attempt.cached)) row.cached = (row.cached ?? 0) + attempt.cached;
         else row.cachePartial = row.partial = true;
@@ -300,14 +307,16 @@ function eligible(records, mode, factoryId) {
   return { runs, excluded: scope.length - runs.length };
 }
 
-export function analyzeRuns(records, mode = 'live', factoryId = '') {
+export function analyzeRuns(records, mode = 'live', factoryId = '', agentVariant = '') {
   const { runs, excluded } = eligible(records, mode, factoryId);
+  const selected = mode === 'live' && agentVariant ? runs.filter((r) => variantId(r) === agentVariant) : [];
   const measured = runs.filter((r) => finite(r.tokens));
   return {
     runs,
     excluded,
     nodes: rankNodes(runs),
-    agentUsage: mode === 'live' ? rankAgentUsage(runs) : [],
+    agentVariant: selected.length ? agentVariant : '',
+    agentUsage: mode === 'live' ? rankAgentUsage(selected.length ? selected : runs) : [],
     successes: runs.filter(success).length,
     firstPass: runs.filter((r) => r.firstPass).length,
     repairs: sum(runs, (r) => r.repairs),

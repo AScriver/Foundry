@@ -156,6 +156,56 @@ test('agent totals follow repair history, including failed and invalidated attem
   assert.doesNotMatch(JSON.stringify([rows, repaired.nodes]), /private|Add a test/);
 });
 
+test('command coverage counts failed retries and invalidations independently of token usage', () => {
+  const failed = step(0, 2, 'failed', { commandsUsed: 4, command: 'private', argv: ['private'] });
+  const skipped = step(2, 3, 'skipped', { commandsUsed: 100, previous: failed });
+  const retry = run({
+    results: { work: step(3, 5, 'completed', { attempt: 2, previous: skipped, commandsUsed: 2 }) },
+  });
+  const invalidated = run({ id: 'failed', status: 'failed', results: {}, invalidated: { work: failed } });
+  const [complete] = analyzeRuns([retry, invalidated]).agentUsage;
+  assert.equal(complete.commandsUsed, 10);
+  assert.equal(complete.commandsMeasured, 3);
+  assert.equal(complete.attempts, 3);
+  assert.doesNotMatch(JSON.stringify(retry.nodes), /private/);
+  const [mixed] = analyzeRuns([retry, run({ id: 'legacy' })]).agentUsage;
+  assert.equal(mixed.commandsUsed, 6);
+  assert.equal(mixed.commandsMeasured, 2);
+  assert.equal(mixed.attempts, 3);
+});
+
+test('command counters distinguish zero from unknown and never project preview counts', () => {
+  const results = { work: step(0, 2, 'completed', { commandsUsed: 0, usage }) };
+  const [zero] = analyzeRuns([run({ results })]).agentUsage;
+  assert.equal(zero.commandsUsed, 0);
+  assert.equal(zero.commandsMeasured, 1);
+  const [legacy] = analyzeRuns([run()]).agentUsage;
+  assert.equal(legacy.commandsUsed, null);
+  assert.equal(legacy.commandsMeasured, 0);
+  const preview = run({ mode: 'preview', results });
+  assert.equal(preview.nodes[0].attempts[0].commandsUsed, undefined);
+  assert.deepEqual(analyzeRuns([preview], 'preview').agentUsage, []);
+});
+
+test('agent revision selection is factory-specific, resets when stale and leaves comparison runs intact', () => {
+  const counted = (id, revision, commandsUsed) => run({
+    id, revision, results: { work: step(0, 2, 'completed', { commandsUsed, usage }) },
+  });
+  const first = counted('first', 1, 8);
+  const second = counted('second', 2, 3);
+  const other = { ...counted('other', 2, 50), factoryId: 'b' };
+  const records = [first, second, other, { ...second, id: 'preview', mode: 'preview' }];
+  const all = analyzeRuns(records, 'live', first.factoryId);
+  assert.equal(all.agentVariant, '');
+  assert.equal(all.agentUsage[0].commandsUsed, 11);
+  const filtered = analyzeRuns(records, 'live', '', variantId(second));
+  assert.equal(filtered.agentVariant, variantId(second));
+  assert.deepEqual(filtered.agentUsage.map((row) => row.commandsUsed), [3]);
+  assert.equal(filtered.runs.length, 3);
+  assert.equal(compareVariants(filtered.runs, variantId(first), variantId(second)).pairs.length, 1);
+  assert.deepEqual(analyzeRuns(records, 'live', first.factoryId, variantId(other)), all);
+});
+
 test('cache coverage is independent of valid input and output totals', () => {
   const record = (id, fields) => run({ id, results: { work: step(0, 1, 'completed', { usage: fields }) } });
   const noCache = record('missing', { ...usage, cached_input_tokens: -1 });

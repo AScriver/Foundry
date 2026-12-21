@@ -316,11 +316,32 @@ function Lessons({ data, config, select, onLearn }) {
   );
 }
 
-function AgentUsage({ rows, select }) {
-  if (!rows.length) return null;
+function AgentUsage({ data, setAgentVariant, select }) {
+  const { runs, agentUsage: rows, agentVariant } = data;
+  if (!rows.length && !agentVariant) return null;
+  const revisions = new Map();
+  const labelCounts = new Map();
+  for (const run of runs) {
+    const id = variantId(run);
+    if (revisions.has(id)) continue;
+    revisions.set(id, run);
+    const name = label(run);
+    labelCounts.set(name, (labelCounts.get(name) || 0) + 1);
+  }
   return (
     <section className="an-card an-panel">
-      <h3>Tokens by agent</h3>
+      <div className="an-line">
+        <h3>Tokens by agent</h3>
+        <select className="an-revision" aria-label="Filter agents by factory revision"
+          value={agentVariant} onChange={(e) => setAgentVariant(e.target.value)}>
+          <option value="">All revisions</option>
+          {[...revisions].map(([id, run]) => (
+            <option key={id} value={id}>
+              {label(run)}{labelCounts.get(label(run)) > 1 ? ' · ' + run.factoryId : ''}
+            </option>
+          ))}
+        </select>
+      </div>
       <small>Input + output, including cached input. Partial totals include only reported usage.</small>
       <div className="an-scroll">
         <table className="an-table an-usage">
@@ -328,12 +349,14 @@ function AgentUsage({ rows, select }) {
             <tr>
               <th>Agent node · Factory</th>
               <th>Attempts</th>
+              <th>Commands</th>
               <th>Tokens</th>
               <th>Cached input</th>
               <th>Run</th>
             </tr>
           </thead>
           <tbody>
+            {!rows.length && <tr><td colSpan={6}>No agent attempts for this revision.</td></tr>}
             {rows.map((row) => (
               <tr key={row.key}>
                 <td>
@@ -348,6 +371,10 @@ function AgentUsage({ rows, select }) {
                   )}
                 </td>
                 <td data-label="Attempts">{number(row.attempts)}</td>
+                <td data-label="Commands">
+                  {row.commandsUsed == null ? 'Unknown' : number(row.commandsUsed) +
+                    (row.commandsMeasured < row.attempts ? ' (partial)' : '')}
+                </td>
                 <td data-label="Tokens"><b>{number(row.tokens)}</b></td>
                 <td data-label="Cached input">{row.cached == null ? 'Unknown' : number(row.cached) + (row.cachePartial ? ' (partial)' : '')}</td>
                 <td>
@@ -638,7 +665,12 @@ export function Analytics({ config, select, onLearn, onReplay, onCases }) {
     };
   }, [refresh]);
   const live = mode === 'live';
-  const data = useMemo(() => analyzeRuns(records || [], mode, factory), [records, mode, factory]);
+  const [agentVariant, setAgentVariant] = useState('');
+  const data = useMemo(() => analyzeRuns(records || [], mode, factory, agentVariant),
+    [records, mode, factory, agentVariant]);
+  useEffect(() => {
+    if (agentVariant && !data.agentVariant) setAgentVariant('');
+  }, [agentVariant, data.agentVariant]);
   const factories = new Map(config.factories.map((f) => [f.id, f.name]));
   for (const run of records || [])
     if (!factories.has(run.factoryId)) factories.set(run.factoryId, run.name + ' (removed)');
@@ -739,7 +771,7 @@ export function Analytics({ config, select, onLearn, onReplay, onCases }) {
                   <RunTrend data={data} select={select} live={live} />
                   {live && <Lessons data={data} config={config} select={select} onLearn={onLearn} />}
                 </div>
-                {live && <AgentUsage rows={data.agentUsage} select={select} />}
+                {live && <AgentUsage data={data} setAgentVariant={setAgentVariant} select={select} />}
                 <NodeTable rows={data.nodes} select={select} />
               </>
             )}
