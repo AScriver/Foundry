@@ -32,7 +32,7 @@ import {
   SkipForward,
   TriangleAlert,
 } from 'lucide-react';
-import { byId, types, allNodes } from '../shared/blueprint.mjs';
+import { byId, types, allNodes, scenarioLabel } from '../shared/blueprint.mjs';
 import { edgesFor, graphIssues } from '../shared/graph.mjs';
 import { colors, Sprite } from './sprites';
 import { IconButton, Status, time, active, fileLink, Dialog } from './common';
@@ -69,10 +69,10 @@ export function nodeInfo(n, agents) {
     gate: 'Approval required',
     output: n.patch ? 'Patch + report' : 'Run report',
     condition:
-      { inputs: 'Prior results', criteria: 'Acceptance criteria', file: 'File rule', brief: 'Task brief' }[
+      { changes: 'Changed paths?', inputs: 'Prior results', criteria: 'Acceptance criteria', file: 'File rule', brief: 'Task brief' }[
         n.target
       ] || 'Yes / No',
-    scenario: (n.assertions?.length || 0) + (n.assertions?.length === 1 ? ' assertion' : ' assertions'),
+    scenario: scenarioLabel(n, (n.assertions?.length || 0) + (n.assertions?.length === 1 ? ' assertion' : ' assertions')),
   }[n.type];
   return {
     id,

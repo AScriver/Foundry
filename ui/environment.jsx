@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { Box, GitBranch, ScanLine, Settings, Terminal, HardDrive, FlaskConical, AlertCircle } from 'lucide-react';
-import { allNodes, checks } from '../shared/blueprint.mjs';
+import { allNodes, checks, scenarioLabel } from '../shared/blueprint.mjs';
 import { environmentEvidence } from '../shared/environment.mjs';
 import { api } from './common';
 import './environment.css';
@@ -61,7 +61,7 @@ function Findings({ title, items, tone }) {
 const availability = value => value === true ? 'Detected' : value === false ? 'Unavailable' : 'Unknown';
 
 function checkList(node) {
-  if (node.type === 'scenario') return 'File assertions · ' + (node.assertions?.length ?? 'Unknown');
+  if (node.type === 'scenario') return scenarioLabel(node, 'File assertions') + ' · ' + (node.assertions?.length ?? 'Unknown');
   return node.checks?.map(id => id === 'command' && node.argv?.length
     ? 'Command: ' + node.argv.map(arg => /\s/.test(arg) ? JSON.stringify(arg) : arg).join(' ')
     : checks[id]?.[0] || id).join(' · ') || 'None';

@@ -1,7 +1,7 @@
 import { changedPaths } from './workspace.mjs';
 import { lstat, open, realpath } from 'node:fs/promises';
 import { isAbsolute, join, relative } from 'node:path';
-import { operations, targets, validateUtility } from '../shared/blueprint.mjs';
+import { changeRules, diffAssertions, operations, targets, validateUtility } from '../shared/blueprint.mjs';
 
 const maxTextBytes = 1024 * 1024;
 const textRule = (rule) => ['includes', 'excludes'].includes(rule.operator);
@@ -56,13 +56,38 @@ async function inspect(cwd, rule, signal) {
   }
 }
 
-export async function runUtility({ node, cwd, brief = '', criteria = '', inputs = [], signal, preview = false }) {
+function evaluateChanges(rule, paths) {
+  const rules = changeRules(rule.path);
+  const within = rule.operator === 'within';
+  const routing = rule.operator === 'changed';
+  const hits = paths.filter(path => {
+    const match = rules.some(name => name.endsWith('/') ? path.startsWith(name) : path === name);
+    return within ? !match : match;
+  });
+  const passed = routing ? hits.length > 0 : hits.length === 0 && (!within || paths.length > 0);
+  const sample = list => list.slice(0, 4).map(name => JSON.stringify(name.slice(0, 120))).join(', ') +
+    (list.length > 4 ? ', …' : '');
+  const label = routing ? targets.changes : diffAssertions[rule.operator];
+  const detail = within && !paths.length ? 'nonempty diff required'
+    : hits.length + (within ? ' outside scope' : ' matched') + (hits.length ? ': ' + sample(hits) : '');
+  return { passed, text: label + ' [' + sample(rules) + '] · ' + paths.length + ' changed · ' + detail };
+}
+
+export async function runUtility({
+  node, cwd, brief = '', criteria = '', inputs = [], signal, preview = false, readChanges = changedPaths,
+}) {
   signal?.throwIfAborted();
   validateUtility(node);
   if (node.type === 'condition') {
-    if (preview && ['file', 'inputs', 'docs'].includes(node.target)) {
+    if (preview && ['file', 'inputs', 'docs', 'changes'].includes(node.target)) {
       const branch = node.previewBranch ?? 'yes';
       return { branch, text: 'Preview only. Simulated ' + targets[node.target] + ' → ' + branch + '.' };
+    }
+    if (node.target === 'changes') {
+      const result = evaluateChanges(node, await readChanges(cwd, signal));
+      signal?.throwIfAborted();
+      const branch = result.passed ? 'yes' : 'no';
+      return { branch, text: result.text + ' → ' + branch };
     }
     if (node.target === 'docs') {
       const paths = await changedPaths(cwd, signal);
@@ -88,14 +113,24 @@ export async function runUtility({ node, cwd, brief = '', criteria = '', inputs 
     };
   }
 
-  if (preview) return { text: 'Preview only. Would evaluate ' + node.assertions.length + ' file assertion(s).' };
+  if (preview) return { text: 'Preview only. Would evaluate ' + node.assertions.length + ' assertion(s).' };
   const lines = [];
+  let paths;
   let failures = 0;
   for (const [i, rule] of node.assertions.entries()) {
-    const passed = await inspect(cwd, rule, signal);
+    let passed, detail;
+    if (Object.hasOwn(diffAssertions, rule.operator)) {
+      paths ??= await readChanges(cwd, signal);
+      const result = evaluateChanges(rule, paths);
+      passed = result.passed;
+      detail = result.text;
+    } else {
+      passed = await inspect(cwd, rule, signal);
+      detail = rule.path + ' · ' + operations[rule.operator];
+    }
     signal?.throwIfAborted();
     if (!passed) failures++;
-    lines.push(i + 1 + '. ' + (passed ? 'PASS' : 'FAIL') + ' · ' + rule.path + ' · ' + operations[rule.operator]);
+    lines.push(i + 1 + '. ' + (passed ? 'PASS' : 'FAIL') + ' · ' + detail);
   }
   const text = lines.join('\n');
   if (failures)

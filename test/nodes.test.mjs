@@ -28,6 +28,67 @@ const condition = (changes) => ({
   ...changes,
 });
 const scenario = (...assertions) => ({ type: 'scenario', assertions });
+const router = path => ({ type: 'condition', target: 'changes', operator: 'changed', path });
+const scope = path => ({ operator: 'within', path });
+const protectedPaths = path => ({ operator: 'protected', path });
+
+test('diff routing and mixed assertions use one snapshot, literal files and subtree boundaries', async t => {
+  const { cwd } = await fixture(t);
+  let reads = 0;
+  const readChanges = () => {
+    reads++;
+    return ['src/deep/new.js', 'README.md', 'src-old/deleted.js'];
+  };
+  const run = node => runUtility({ cwd, node, readChanges });
+  const result = await run(router('docs/\r\nsrc/'));
+  assert.equal(result.branch, 'yes');
+  assert.match(result.text, /3 changed · 1 matched: "src\/deep\/new.js"/);
+  assert.equal(reads, 1);
+  assert.equal((await run(router('Src/\nREADME\nsrc/deep'))).branch, 'no');
+  reads = 0;
+  await run(scenario(scope('src/\r\nREADME.md\r\nsrc-old/'), protectedPaths('config/'),
+    { operator: 'includes', path: 'src/sample.txt', value: 'First line' }));
+  assert.equal(reads, 1);
+  reads = 0;
+  await assert.rejects(run(scenario(scope('src/\nREADME.md'), protectedPaths('src-old/'))), err => {
+    assert.equal(err.repairable, true);
+    assert.match(err.message, /2 acceptance assertion/);
+    assert.match(err.message, /Change scope.*1 outside scope: "src-old\/deleted.js"/);
+    assert.match(err.message, /Protected paths.*1 matched: "src-old\/deleted.js"/);
+    return true;
+  });
+  assert.equal(reads, 1);
+});
+
+test('empty diffs, simulated branches and unavailable snapshots are distinct', async () => {
+  const empty = node => runUtility({ node, readChanges: () => [] });
+  assert.equal((await empty(router('src/'))).branch, 'no');
+  await empty(scenario(protectedPaths('src/')));
+  await assert.rejects(empty(scenario(scope('src/'))), /nonempty diff required/);
+  const readChanges = () => { throw new Error('diff unavailable'); };
+  for (const previewBranch of ['yes', 'no']) {
+    const node = { ...router('src/'), previewBranch };
+    assert.equal((await runUtility({ node, preview: true, readChanges })).branch, previewBranch);
+  }
+  const node = scenario(scope('src/'), protectedPaths('docs/'), { operator: 'exists', path: 'missing' });
+  await runUtility({ node, preview: true, readChanges });
+  for (const live of [node, router('src/')])
+    await assert.rejects(runUtility({ node: live, readChanges }), /diff unavailable/);
+});
+
+test('diff lists reject unsafe or excessive entries and operators stay source-specific', async () => {
+  const preview = node => runUtility({ node, preview: true });
+  for (const path of ['', ' ', '/tmp', 'C:/file', 'a\\b', 'a//b', './a', '../', 'a/.Git/x', '*', 'a?',
+    '[ab]', 'a\tb', 'a\rb', 'a\x7f', 'a\n\nb', 'a\n', 'a'.repeat(501), 'a\n'.repeat(32) + 'b',
+    ('a'.repeat(450) + '\n').repeat(10) + 'b']) {
+    await assert.rejects(preview(router(path)), /Git path/);
+    await assert.rejects(preview(scenario(scope(path))), /Git path/);
+  }
+  await assert.rejects(preview({ ...router('src/'), operator: 'within' }), /changed paths/);
+  await assert.rejects(preview(condition({ target: 'file', ...protectedPaths('a') })), /file comparison/);
+  await assert.rejects(preview(scenario(router('a'))), /file comparison/);
+  await assert.rejects(preview(condition({ operator: 'changed' })), /text comparison/);
+});
 
 test('text routing uses literal, case-sensitive phrases and only the provided input texts', async () => {
   const cases = [

@@ -34,7 +34,15 @@ export const targets = {
   inputs: 'Earlier results',
   file: 'Workspace file',
   docs: 'Documentation-only diff',
+  changes: 'Changed paths?',
 };
+export const diffAssertions = { within: 'Change scope', protected: 'Protected paths' };
+export function scenarioLabel(node, fallback) {
+  const labels = Array.isArray(node.assertions) ? node.assertions.map(rule =>
+    Object.hasOwn(diffAssertions, rule?.operator) ? diffAssertions[rule.operator] : 'File assertions',
+  ) : [];
+  return labels.some(label => label !== 'File assertions') ? [...new Set(labels)].join(' + ') : fallback;
+}
 export const art = ['planner', 'developer', 'reviewer', 'bot', 'terminal', 'shield'];
 export const efforts = ['', 'low', 'medium', 'high', 'xhigh', 'max'];
 export const programs = ['node', 'python', 'dotnet', 'go', 'cargo', 'git', 'java'];
@@ -397,6 +405,21 @@ function unique(list, kind, max) {
     validText(it.name, 'Name', 60);
   }
 }
+export function changeRules(path) {
+  const normalized = typeof path === 'string' ? path.replaceAll('\r\n', '\n') : path;
+  validText(normalized, 'Git paths', 4096);
+  const rules = normalized.split('\n');
+  ensure(rules.length <= 32, 'Use at most 32 Git paths.');
+  for (const [i, name] of rules.entries()) {
+    const parts = name.replace(/\/$/, '').split('/');
+    ensure(
+      name.length <= 500 && !/[\\:*?\[\]\x00-\x1f\x7f-\x9f]/.test(name) &&
+        parts.every(part => part.trim() && !['.', '..', '.git'].includes(part.toLowerCase())),
+      'Line ' + (i + 1) + ': enter a literal relative Git path (src/ or README.md). No blanks, traversal, .git or wildcards.',
+    );
+  }
+  return rules;
+}
 export function validateFileRule(rule) {
   validText(rule?.path, 'Relative file path', 500);
   const parts = rule.path.split(/[\\/]/);
@@ -422,10 +445,17 @@ export function validateUtility(node) {
       Array.isArray(node.assertions) && node.assertions.length > 0 && node.assertions.length <= 20,
       'A scenario requires 1–20 file assertions.',
     );
-    node.assertions.forEach(validateFileRule);
+    for (const rule of node.assertions) {
+      if (['within', 'protected'].includes(rule?.operator)) changeRules(rule.path);
+      else validateFileRule(rule);
+    }
   } else if (node.type === 'condition') {
     ensure(typeof node.target === 'string' && Object.hasOwn(targets, node.target), 'Choose a condition source.');
     if (node.target === 'file') validateFileRule(node);
+    else if (node.target === 'changes') {
+      ensure(node.operator === 'changed', 'Choose changed paths routing.');
+      changeRules(node.path);
+    }
     else if (node.target === 'docs') ensure(node.operator === 'docs', 'Choose documentation-only routing.');
     else {
       ensure(['includes', 'excludes'].includes(node.operator), 'Choose a text comparison.');

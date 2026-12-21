@@ -47,6 +47,7 @@ import {
   targets,
   routedTemplate,
   operations,
+  diffAssertions,
   pruneReferences,
 } from '../shared/blueprint.mjs';
 import { ancestorIds, edgesFor } from '../shared/graph.mjs';
@@ -684,6 +685,15 @@ function library(config, factory) {
       { type: 'check', checks: [id], ...(id === 'command' ? { argv: ['node', '--test'] } : {}) },
     );
   }
+  add('Verify', 'Change scope', ClipboardCheck, 'Block an empty diff or changes outside allowed paths.', {
+    type: 'scenario', assertions: [{ operator: 'within', path: '' }],
+  });
+  add('Verify', 'Protected paths', ClipboardCheck, 'Block any diff touching protected files or directories.', {
+    type: 'scenario', assertions: [{ operator: 'protected', path: '' }],
+  });
+  add('Flow', 'Changed paths?', GitBranch, 'Route Yes if any path in the diff matches a file or subtree.', {
+    type: 'condition', target: 'changes', operator: 'changed', path: '', previewBranch: 'yes',
+  });
   add('Flow', 'Docs only?', GitBranch, 'Route by changed file extensions, including deletions and renames.', {
     type: 'condition',
     target: 'docs',
@@ -728,6 +738,10 @@ function library(config, factory) {
     );
   for (const f of config.factories) {
     for (const n of allNodes(f)) {
+      if (n.type === 'condition' && n.target === 'changes')
+        add('Reuse', n.name, GitBranch, 'Copy changed paths from ' + f.name + '.', {
+          type: 'condition', target: 'changes', operator: 'changed', path: n.path, previewBranch: n.previewBranch,
+        });
       if (n.type === 'scenario')
         add(
           'Reuse',
@@ -875,26 +889,30 @@ function NodeLibrary({ config, factory, close, choose }) {
 }
 
 function RuleFields({ rule, set, condition = false }) {
-  const isFile = !condition || rule.target === 'file';
+  const diff = condition ? rule.target === 'changes' : Object.hasOwn(diffAssertions, rule.operator);
+  const isFile = !diff && (!condition || rule.target === 'file');
   const needsText = ['includes', 'excludes'].includes(rule.operator);
+  const comparisons = condition ? operations : { ...operations, ...diffAssertions };
+  function selectRule(operator, target = rule.target) {
+    const next = { ...rule, operator };
+    if (condition) next.target = target;
+    if (target !== 'inputs') delete next.contextIds;
+    if (condition && !['file', 'changes'].includes(target)) delete next.path;
+    else if (diff !== (operator === 'changed' || Object.hasOwn(diffAssertions, operator))) next.path = '';
+    if (!['includes', 'excludes'].includes(operator)) delete next.value;
+    set(next);
+  }
   return (
     <>
       {condition && (
         <Field label="Evaluate">
           <select
             value={rule.target}
-            onChange={(e) =>
-              set({
-                ...rule,
-                target: e.target.value,
-                operator:
-                  e.target.value === 'docs'
-                    ? 'docs'
-                    : rule.operator === 'docs' || (e.target.value !== 'file' && !needsText)
-                      ? 'includes'
-                      : rule.operator,
-              })
-            }
+            onChange={(e) => {
+              const target = e.target.value;
+              selectRule(target === 'docs' ? 'docs' : target === 'changes' ? 'changed'
+                : needsText ? rule.operator : 'includes', target);
+            }}
           >
             {Object.entries(targets).map(([key, name]) => (
               <option value={key} key={key}>
@@ -909,7 +927,7 @@ function RuleFields({ rule, set, condition = false }) {
           Yes only for a non-empty change where every added, modified or deleted path ends in .md, .markdown, .rst
           or .adoc. Use full checks if your project executes documentation.
         </Info>
-      ) : (
+      ) : condition && diff ? null : (
         <div className={isFile ? 'cols' : ''}>
           {isFile && (
             <Field label="Relative file path">
@@ -917,9 +935,9 @@ function RuleFields({ rule, set, condition = false }) {
             </Field>
           )}
           <Field label="Comparison">
-            <select {...field(rule, set, 'operator')}>
-              {Object.entries(operations)
-                .filter(([key]) => isFile || ['includes', 'excludes'].includes(key))
+            <select value={rule.operator} onChange={e => selectRule(e.target.value)}>
+              {Object.entries(comparisons)
+                .filter(([key]) => !condition || isFile || ['includes', 'excludes'].includes(key))
                 .map(([key, name]) => (
                   <option key={key} value={key}>
                     {name}
@@ -928,6 +946,18 @@ function RuleFields({ rule, set, condition = false }) {
             </select>
           </Field>
         </div>
+      )}
+      {diff && (
+        <Field label="Git paths · one per line"
+          hint="Exact file or subtree ending in /. Case sensitive, no globs. Up to 32 lines.">
+          <textarea required rows={3} maxLength={4096} placeholder={'src/\nREADME.md'} {...field(rule, set, 'path')} />
+          <small>
+            Place after the writer. Includes additions, deletions and both sides of renames.{' '}
+            {condition ? 'Any match routes Yes; otherwise No. Wire both branches manually.'
+              : rule.operator === 'within' ? 'Every change must match. An empty diff fails.'
+              : 'Any match blocks. An empty diff passes.'}
+          </small>
+        </Field>
       )}
       {needsText && (
         <Field label="Exact text" hint="Case sensitive. Line endings are normalized.">
@@ -974,10 +1004,12 @@ function ScenarioEditor({ n, set }) {
       >
         <Plus /> Add assertion
       </button>
-      <small>
-        Use regular files inside the workspace. Text checks require an existing UTF-8 file up to 1 MiB. Folder
-        checks, wildcard paths and links aren’t supported.
-      </small>
+      {n.assertions.some(rule => Object.hasOwn(operations, rule.operator)) && (
+        <small>
+          File comparisons require regular workspace files, not folders or links. Text checks require
+          an existing UTF-8 file up to 1 MiB.
+        </small>
+      )}
     </>
   );
 }
@@ -991,7 +1023,7 @@ function ConditionEditor({ n, set }) {
           output.
         </small>
       )}
-      {['file', 'inputs', 'docs'].includes(n.target) && (
+      {['file', 'inputs', 'docs', 'changes'].includes(n.target) && (
         <Field
           label="Simulated preview result"
           hint="Preview won’t read project files or run workers. Live runs evaluate the actual condition."
@@ -1134,8 +1166,15 @@ export function NodeForm({ config, factory, close, save, node, layerId }) {
     const verification = middle.find((l) => l.nodes.some((x) => x.type === 'check' || x.review));
     const requested = byId(middle, layerId) || middle.find((l) => !l.nodes.length);
     const selected = layerAccepts(requested, target, available) ? requested : null;
+    const diffNode = target.target === 'changes' ||
+      target.assertions?.some(rule => Object.hasOwn(diffAssertions, rule.operator));
+    const lastWriter = diffNode && factory.layers.findLastIndex(layer =>
+      layer.nodes.some(item => item.type === 'agent' && byId(available, item.agentId)?.access === 'workspace-write'),
+    );
     const where =
-      group === 'Plan'
+      diffNode
+        ? lastWriter >= 0 ? factory.layers[lastWriter + 1]?.id : insertion
+        : group === 'Plan'
         ? factory.layers[1]?.id
         : target.name === 'Plan sign-off' || target.type === 'condition'
           ? writer?.id
@@ -1169,7 +1208,7 @@ export function NodeForm({ config, factory, close, save, node, layerId }) {
         if (!['includes', 'excludes'].includes(rule.operator)) delete rule.value;
     }
     if (saved.type === 'condition') {
-      if (saved.target !== 'file') delete saved.path;
+      if (!['file', 'changes'].includes(saved.target)) delete saved.path;
       if (!['includes', 'excludes'].includes(saved.operator)) delete saved.value;
       if (saved.target !== 'inputs') delete saved.contextIds;
     }

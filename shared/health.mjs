@@ -1,4 +1,4 @@
-import { allNodes, checks, verifiedPatch } from './blueprint.mjs';
+import { allNodes, checks, scenarioLabel, verifiedPatch } from './blueprint.mjs';
 import { edgesFor, graphIssues, incomingFor } from './graph.mjs';
 
 // A route is a scheduler outcome, not a single path: parallel siblings
@@ -127,7 +127,7 @@ export function factoryHealth({ factory, agents, cli, run }) {
         : tests ? 'Tests configured' : full ? 'Full verification configured at ' + gate.name
         : configured.includes('command') ? 'Custom command configured · test coverage unknown'
         : 'No code tests after ' + last.name;
-      const names = suites.map(n => n.name + ': ' + (n.type === 'scenario' ? 'file assertions'
+      const names = suites.map(n => n.name + ': ' + (n.type === 'scenario' ? scenarioLabel(n, 'file assertions')
         : n.checks?.map(c => checks[c]?.[0]).join(', ') || 'no checks'));
       const custom = suites.find(n => n.type === 'check' && n.checks?.includes('command'));
       const check = custom || suites.find(n => n.type === 'check');

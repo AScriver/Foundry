@@ -32,6 +32,16 @@ The reference sets a **350,000 reported-token threshold**, two shared repair att
 - **Project command** executes a supported local program directly under a read-only Codex sandbox, without a model call or shell. Use one literal argument per line. Example: choose `python`, then enter `-m` and `unittest` on separate lines. Use separate check nodes for more commands. Available choices are Node, Python, Git, Go, Cargo, Java and .NET, subject to local PATH. A nonzero exit blocks the next layer. Tools needing dependency installs, network, cache writes or build outputs may not work in this profile.
 - Place review and approval **after the last writer**. A blocking reviewer must return PASS. An explicit REVISE or repairable test failure can send feedback to the preceding writer or an earlier writer chosen under **Routing, context & output**. Up to three repairs per run are shared by automatic retries and operator requests. Missing verdicts or CLI failures are not automatic requests to rewrite the code.
 
+### Check changed paths
+
+Place these nodes after the writer. Enter one literal, case-sensitive Git path per line: `README.md` matches only that file; `src/` covers its subtree, not `src-old/`. Use up to 32 lines (500 characters each, 4,096 total), without blanks, globs, backslashes, traversal or `.git`. The diff includes unignored additions, deletions and both sides of renames.
+
+- **Flow → Changed paths?** routes Yes on any match, otherwise No. Wire both branches manually and select a simulated branch for preview.
+- **Verify → Change scope** requires a nonempty diff with every path covered.
+- **Verify → Protected paths** blocks any match and allows an empty diff.
+
+Verify rules can share a scenario with file assertions and send failures back for repair. Preview skips inspection. Path checks do not establish test coverage.
+
 ## Design, operate and improve
 
 - **Add node** searches role templates, reusable profiles, check suites, scenarios and control steps. Conditions can inspect the brief, criteria, selected earlier results, workspace files or actual changed paths. Independent file assertions (exists, absent, includes or excludes) live in the factory definition. They supplement behavioral tests, not replace them.

@@ -9,6 +9,15 @@ const node = (factory, id) => allNodes(factory).find(n => n.id === id);
 const inspect = (factory, agents = starterAgents) => factoryHealth({ factory, agents, cli: { available: true } });
 const gaps = factory => inspect(factory).rows.filter(row => row.gap);
 
+test('path assertions are named but do not count as code tests', () => {
+  const factory = git();
+  const suite = node(factory, 'tests');
+  delete suite.checks;
+  suite.type = 'scenario';
+  suite.assertions = [{ operator: 'within', path: 'src/' }, { operator: 'protected', path: 'src/vendor/' }];
+  assert.ok(gaps(factory).some(row => /No code tests.*Change scope.*Protected paths/.test(row.detail)));
+});
+
 test('switching source leaves valid wiring but removes example coverage; selecting tests closes the gap', () => {
   const factory = git();
   const snapshot = structuredClone(factory);
