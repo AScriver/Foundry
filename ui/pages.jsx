@@ -403,7 +403,7 @@ export function Details({ run, open, close, node, file, onDecision, gate: review
         {run.mode === 'live' && (
           <code>
             {tokenLabel(run.tokensUsed)}{run.usagePartial && run.tokensUsed != null ? ' (partial)' : ''}
-            {run.factory.tokenBudget ? ' / ' + run.factory.tokenBudget.toLocaleString() : ''} tokens
+            {run.factory.tokenBudget ? ' / ' + (run.budgetLimit ?? run.factory.tokenBudget).toLocaleString() : ''} tokens
           </code>
         )}
         {run.repairs != null && (
@@ -412,6 +412,16 @@ export function Details({ run, open, close, node, file, onDecision, gate: review
           </code>
         )}
       </div>
+      {!!run.budgetLimit && (
+        <section>
+          <p>{run.usagePartial ? 'Incomplete usage' : run.tokensRemaining + ' remaining · ' + run.tokensOvershoot + ' overshoot'}
+            {' · '}Review reserve: {run.factory.reviewReserve || 0}. Interrupts at model response boundaries, not a hard billing cap.</p>
+          {run.budgetChanges?.map((change, i) => (
+            <p key={i}>{stamp(change.at)} · {change.from} → {change.to} · {change.spent} spent · {change.reason}
+              {' · '}Patch <code>{change.patchId}</code></p>
+          ))}
+        </section>
+      )}
       {!!run.decisions?.length && (
         <details>
           <summary>Decision history · {run.decisions.length}</summary>

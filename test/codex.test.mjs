@@ -116,6 +116,97 @@ test('exact command ceiling excludes edits and completions; malformed usage stay
   assert.deepEqual(response.usage, { input_tokens: 0, output_tokens: null, cached_input_tokens: null });
 });
 
+test('cache exceeding known input is unknown without losing totals', async (t) => {
+  fakeSession(t, [answer, { ...complete, usage: { ...complete.usage, cached_input_tokens: 32 } }]);
+  assert.deepEqual((await runCodex(request)).usage, { ...complete.usage, cached_input_tokens: null });
+});
+
+test('metered workers use scrubbed app server without exec fallback on failure', async (t) => {
+  fakeInstall(t);
+  const launches = [];
+  t.mock.method(childProcess, 'spawn', (_, args, { env }) => {
+    launches.push([args[0], env.CODEX_THREAD_ID]);
+    throw new Error('Unavailable');
+  });
+  await assert.rejects(runCodex({ ...request, onUsage: () => {} }));
+  assert.deepEqual(launches, [['app-server', undefined]]);
+});
+
+function fakeMeteredTurn(t, start, interrupt) {
+  fakeInstall(t);
+  const child = Object.assign(new EventEmitter(), {
+    stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough(),
+  });
+  t.mock.method(childProcess, 'spawn', () => child);
+  const send = (data) => child.stdout.write(JSON.stringify(data) + '\n');
+  const ids = { threadId: 'T', turnId: 'U' };
+  child.stdin.on('data', (wire) => {
+    const { id, method, params } = JSON.parse(wire);
+    queueMicrotask(() => {
+      if (method === 'initialize') send({ id, result: {} });
+      if (method === 'thread/start') send({ id, result: {
+        cwd: request.cwd, thread: { id: 'T', ephemeral: true },
+        approvalPolicy: 'never', sandbox: { type: 'readOnly', networkAccess: false },
+      } });
+      if (method === 'turn/start') {
+        send({ id, result: { turn: { id: 'U', status: 'inProgress' } } });
+        start(send, ids);
+      }
+      if (method === 'turn/interrupt') {
+        send({ id, result: {} });
+        interrupt(send, params, child);
+      }
+    });
+  });
+  child.stdin.on('end', () => child.emit('close', 0));
+  return ids;
+}
+
+test('process closure after a live budget interrupt leaves the latest usage incomplete', async (t) => {
+  const interrupts = [];
+  const update = (send, ids, outputTokens) => send({
+    method: 'thread/tokenUsage/updated',
+    params: { ...ids, tokenUsage: { total: { inputTokens: 31, cachedInputTokens: 17, outputTokens } } },
+  });
+  const ids = fakeMeteredTurn(t, (send, ids) => update(send, ids, 6), (send, params, child) => {
+    interrupts.push(params);
+    update(send, params, 8);
+    child.emit('close', 1);
+  });
+  await assert.rejects(runCodex({
+    ...request,
+    timeoutMs: 3000,
+    onUsage() { throw new Error('Token budget reached'); },
+  }), { message: 'Token budget reached', usagePartial: true, usage: complete.usage });
+  assert.deepEqual(interrupts, [ids]);
+});
+
+test('metered command ceiling counts only starts and interrupts the active turn', async (t) => {
+  const counts = [], interrupts = [], labels = [];
+  const item = { type: 'commandExecution', exitCode: 0 };
+  const ids = fakeMeteredTurn(t, (send, ids) => {
+    for (const event of ['item/started', 'item/completed', 'item/started'])
+      send({ method: event, params: { ...ids, item } });
+  }, (send, params) => {
+    interrupts.push(params);
+    send({ method: 'turn/completed', params: { ...ids, turn: { id: 'U', status: 'interrupted' } } });
+  });
+  await assert.rejects(
+    runCodex({
+      ...request,
+      maxCommands: 1,
+      onCommand: (n) => counts.push(n),
+      onEvent: (label) => labels.push(label),
+      onUsage: () => {},
+      timeoutMs: 3000,
+    }),
+    { message: /command limit exceeded.*2\/1/i, commandsUsed: 2 },
+  );
+  assert.deepEqual(counts, [1, 2]);
+  assert.ok(labels.some((label) => label.startsWith('Workspace command · exit 0')));
+  assert.deepEqual(interrupts, [ids]);
+});
+
 test('recovered completion without usage clears transient error telemetry', async (t) => {
   fakeSession(t, [{ type: 'error', usage: complete.usage }, answer, { type: 'turn.completed' }]);
   assert.equal((await runCodex(request)).usage, undefined);

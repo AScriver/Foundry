@@ -124,7 +124,7 @@ const server = createServer(async (req, res) => {
       if (path === '/api/runs') return send(engine.start({ ...userTask(data), baseline: recordedBaseline(data) }));
       if (path === '/api/action')
         return send(engine.action(data.id, data.action, data.gate, data.comment, data.attempt));
-      if (path === '/api/retry') return send(await engine.retry(data.id));
+      if (path === '/api/retry') return send(await engine.retryRequest(data));
       if (path === '/api/queue')
         return send(
           data.action === 'add'

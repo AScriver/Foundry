@@ -181,7 +181,15 @@ export async function runMetered({
       if (method === 'thread/tokenUsage/updated') {
         // Never sum snapshots or add cached input again. Keep final reports
         // already in transit after interrupt for accurate failed-attempt totals.
-        usage = counters(p.tokenUsage?.total);
+        const next = counters(p.tokenUsage?.total);
+        // After interruption the engine only sees the final snapshot. Keep
+        // enforcing cumulative input/output here, even if the turn completes.
+        if (stopped && (next.input_tokens == null || next.output_tokens == null ||
+            next.input_tokens < usage?.input_tokens || next.output_tokens < usage?.output_tokens)) {
+          stopped.usagePartial = true;
+          return;
+        }
+        usage = next;
         if (!stopped) onUsage({ ...usage });
         return;
       }
@@ -249,6 +257,8 @@ export async function runMetered({
       if (!stopped && !text) stopped = new Error('Codex completed without a final message.');
       if (stopped) {
         if (usage) stopped.usage = usage;
+        // An interrupt acknowledgement is not a terminal usage boundary.
+        if (!done) stopped.usagePartial = true;
         return reject(stopped);
       }
       resolve(usage ? { text, usage } : { text });

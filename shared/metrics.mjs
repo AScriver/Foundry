@@ -12,7 +12,8 @@ export function cleanUsage(raw) {
   return {
     input_tokens: field(raw.input_tokens),
     output_tokens: field(raw.output_tokens),
-    cached_input_tokens: field(raw.cached_input_tokens),
+    cached_input_tokens: validTokens(raw.input_tokens) && field(raw.cached_input_tokens) > raw.input_tokens
+      ? null : field(raw.cached_input_tokens),
   };
 }
 const count = (n) => (Number.isSafeInteger(n) && n >= 0 ? n : 0);
@@ -112,6 +113,12 @@ export function summarizeRun(r) {
           attempt.tokens = usage.input_tokens + usage.output_tokens;
           tokens += attempt.tokens;
           measured++;
+          // A last good snapshot is a lower bound, not a complete final report.
+          if (step.meterPending || step.usagePartial) {
+            attempt.usagePartial = true;
+            missingUsage++;
+            missingCache++;
+          }
         } else missingUsage++;
         if (usage?.cached_input_tokens != null) {
           attempt.cached = usage.cached_input_tokens;
@@ -127,6 +134,15 @@ export function summarizeRun(r) {
     if (writer) repairs += Math.max(0, attempts.length - 1);
     if (attempts.length)
       nodes.push({ id: node.id, type: node.type, name: node.name, review: !!node.review, attempts });
+  }
+  // Older checkpoints may only flag the run. Attribute the partial snapshot
+  // to an agent only if exactly one failed or interrupted attempt can explain it.
+  if (r.mode === 'live' && r.usagePartial && !missingUsage) {
+    const candidates = nodes.flatMap((node) => node.attempts).filter(
+      (attempt) => finite(attempt.tokens) && ['failed', 'interrupted'].includes(attempt.status),
+    );
+    if (candidates.length === 1) candidates[0].usagePartial = true;
+    missingCache++;
   }
   const decisions = r.decisions?.length >= gateActions.length ? r.decisions : gateActions;
   const gateMs =
@@ -184,7 +200,7 @@ export function summarizeRun(r) {
     tokens: measured ? tokens : null,
     cached,
     cachePartial: missingCache > 0,
-    partial: r.mode === 'live' && missingUsage > 0,
+    partial: r.mode === 'live' && (!!r.usagePartial || missingUsage > 0),
   };
 }
 
@@ -260,6 +276,7 @@ function rankAgentUsage(runs) {
       const row = groups.get(key);
       for (const attempt of dispatched) {
         row.attempts++;
+        if (attempt.usagePartial) row.usagePartial = row.cachePartial = row.partial = true;
         if (finite(attempt.cached)) row.cached = (row.cached ?? 0) + attempt.cached;
         else row.cachePartial = row.partial = true;
         if (!finite(attempt.tokens)) {

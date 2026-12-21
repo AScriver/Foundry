@@ -31,11 +31,11 @@ import {
   TriangleAlert,
   PackageCheck,
 } from 'lucide-react';
-import { byId, validateStart } from '../shared/blueprint.mjs';
+import { byId, developerReturn, validateStart } from '../shared/blueprint.mjs';
 import { graphIssues } from '../shared/graph.mjs';
 import { forkVersion } from '../shared/library.mjs';
 import { Mark } from './sprites';
-import { Menu, Status, IconButton, api, Dialog, duration, active } from './common';
+import { Menu, Status, IconButton, api, Dialog, Toggle, duration, active } from './common';
 import { Floor, Console } from './floor';
 import { AgentForm, NodeForm, RunForm, FactoryForm, LayerForm } from './forms';
 import { Agents, Guide, Runs, Runtime, Details } from './pages';
@@ -447,16 +447,49 @@ function App() {
         </Dialog>
       );
       break;
-    case 'retry':
+    case 'retry': {
+      const target = developerReturn(run);
+      const manual = modal.returnToDeveloper;
       dialog = (
         <Dialog
           title="Resume from checkpoint?"
           close={close}
-          saveLabel="Resume run"
-          onSave={async () => setViewed(await api('retry', { id: run.id }))}
+          saveLabel={manual ? 'Return to developer' : 'Resume run'}
+          onSave={async () => setViewed(await api('retry', {
+            id: modal.runId, observedStop: modal.observedStop,
+            tokenBudget: modal.tokenBudget, reason: modal.reason, returnToDeveloper: manual,
+          }))}
         >
+          {target && (
+            <Toggle
+              label="Return to developer"
+              hint={`Automatic repairs exhausted. Send ${target.review.name}’s findings to ${target.writer.name} for one more attempt, then rerun checks, review and approvals within the existing budget.`}
+              value={!!manual}
+              set={(enabled) => open({ ...modal, returnToDeveloper: enabled ? {
+                reviewId: target.review.id, attempt: target.attempt, patchId: run.checkpoint, reason: '',
+              } : undefined })}
+            />
+          )}
+          {manual && (
+            <label>Reason for another attempt
+              <textarea required maxLength={1000} value={manual.reason}
+                onChange={(e) => open({ ...modal, returnToDeveloper: { ...manual, reason: e.target.value } })} />
+            </label>
+          )}
+          {modal.observedStop && (
+            <>
+              <label>New total token budget
+                <input type="number" required max={100000000}
+                  min={1 + Math.max(modal.observedStop.budgetLimit, modal.observedStop.tokensUsed + (run.factory.reviewReserve || 0))}
+                  onChange={(e) => open({ ...modal, tokenBudget: Number(e.target.value) })} />
+              </label>
+              <label>Reason for increase
+                <textarea required onChange={(e) => open({ ...modal, reason: e.target.value })} />
+              </label>
+            </>
+          )}
           <p>
-            Use the saved workflow v{run.revision} and retry from the unresolved layer. Prior approval will not
+            Use the saved workflow v{run.revision} and retry from {manual ? 'the developer' : 'the unresolved layer'}. Prior approval will not
             carry over. To use new settings instead, choose Replay.
           </p>
           {run.mode === 'live' && (
@@ -468,6 +501,7 @@ function App() {
         </Dialog>
       );
       break;
+    }
     case 'guide':
       dialog = <Guide close={close} />;
       break;
@@ -585,7 +619,7 @@ function App() {
                 {run.mode === 'live' && (
                   <code className="token-clock" title="Reported input and output tokens">
                     {run.tokensUsed?.toLocaleString() ?? 'unknown'}{run.usagePartial && run.tokensUsed != null ? ' (partial)' : ''}
-                    {f.tokenBudget ? ' / ' + f.tokenBudget.toLocaleString() : ''} tokens
+                    {f.tokenBudget ? ' / ' + (run.budgetLimit ?? f.tokenBudget).toLocaleString() : ''} tokens
                   </code>
                 )}
                 <span className="spacer" />
@@ -651,7 +685,12 @@ function App() {
                     />
                     {['failed', 'rejected', 'interrupted'].includes(run.status) &&
                       (run.workspace || run.mode === 'preview') && (
-                        <button disabled={occupied} onClick={() => open({ kind: 'retry' })}>
+                        <button disabled={occupied} onClick={() => open({
+                          kind: 'retry', runId: run.id,
+                          observedStop: run.budgetStop ? {
+                            checkpoint: run.checkpoint, budgetLimit: run.budgetLimit, tokensUsed: run.tokensUsed,
+                          } : undefined,
+                        })}>
                           <RotateCcw />
                           Resume
                         </button>

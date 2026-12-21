@@ -4,6 +4,7 @@ import { delimiter, isAbsolute, join } from 'node:path';
 import { stripVTControlCharacters } from 'node:util';
 import { programs } from '../shared/blueprint.mjs';
 import { cleanUsage } from '../shared/metrics.mjs';
+import { runMetered } from './meter.mjs';
 
 const windows = process.platform === 'win32';
 const system32 = join(process.env.SystemRoot || 'C:\\Windows', 'System32');
@@ -131,6 +132,8 @@ export async function runCodex({
   timeoutMs = 600_000,
   signal,
   onEvent = () => {},
+  onUsage,
+  toolOutputTokenLimit,
 }) {
   if (!Number.isInteger(maxCommands) || maxCommands < 0 || maxCommands > 200)
     throw new Error('Invalid Codex command limit.');
@@ -190,6 +193,28 @@ export async function runCodex({
     'TOOL_CALL_ID',
   ])
     delete env['CODEX_' + key];
+
+  if (onUsage) {
+    let commandsUsed = 0;
+    try {
+      const response = await runMetered({
+        cli, cwd, prompt, model, effort, access, timeoutMs, signal, env, stopTree, toolOutputTokenLimit,
+        onUsage: (usage) => onUsage(cleanUsage(usage)),
+        onEvent(label) {
+          if (label === 'Running a workspace command') {
+            onCommand(++commandsUsed);
+            if (maxCommands && commandsUsed > maxCommands)
+              throw new Error(`Workspace command limit exceeded (${commandsUsed}/${maxCommands}). The last command may have started.`);
+          }
+          onEvent(label);
+        },
+      });
+      if (response.usage) response.usage = cleanUsage(response.usage);
+      return response;
+    } catch (error) {
+      throw Object.assign(error, { commandsUsed, usage: cleanUsage(error.usage) });
+    }
+  }
 
   return new Promise((resolve, reject) => {
     const child = childProcess.spawn(cli.path, args, { ...launchOptions, cwd, env, detached: !windows });

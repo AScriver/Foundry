@@ -340,7 +340,7 @@ function AgentUsage({ rows, select }) {
                   <small>{row.factory}</small>
                   {row.partial && (
                     <small className="an-coverage">
-                      {!row.measured ? 'Usage unknown' : row.measured === row.attempts
+                      {row.usagePartial ? 'Partial usage · last known counts' : !row.measured ? 'Usage unknown' : row.measured === row.attempts
                         ? 'Partial cache data'
                         : `Partial · ${row.measured}/${row.attempts} measured`}
                     </small>

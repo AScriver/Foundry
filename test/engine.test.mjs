@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
-import { cp, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
+import { cp, mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { FactoryEngine } from '../server/engine.mjs';
-import { defaultConfig } from '../shared/blueprint.mjs';
+import { defaultConfig, developerReturn, routedTemplate } from '../shared/blueprint.mjs';
 import { analyzeRuns, summarizeRun } from '../shared/metrics.mjs';
 
 // Exercise the real scheduler, events, configuration and disk persistence, but
@@ -40,8 +40,8 @@ async function fixture(t, overrides = {}) {
     criteria: 'Fixture acceptance',
     mode: 'live',
   };
-  async function restartCopy() {
-    const restart = join(root, 'restored');
+  async function restartCopy(name = 'restored') {
+    const restart = join(root, name);
     await cp(state, restart, { recursive: true });
     return new FactoryEngine(restart, services);
   }
@@ -694,6 +694,481 @@ test('token cap counts reported input and output once, including repair and retr
   verifyAccounting(retry);
 });
 
+const tokens = (input, output = 0) => ({ input_tokens: input, output_tokens: output, cached_input_tokens: input });
+
+test('a measured writer stop is recoverable on disk before diagnostic logging and after restart', async (t) => {
+  let calls = 0;
+  const { engine, request, restartCopy, reopen } = await fixture(t, {
+    runCodex: async ({ onUsage }) => {
+      if (++calls === 2) onUsage(tokens(9));
+      return { text: 'PASS', usage: tokens(1) };
+    },
+  });
+  const cfg = structuredClone(engine.config);
+  cfg.factories[0].tokenBudget = 10;
+  const run = engine.start({ ...request, revision: engine.save(cfg).revision });
+  const job = engine.active;
+  const diagnostic = job.diagnostic.bind(job);
+  let restarted, logged;
+  job.diagnostic = async () => {
+    restarted = await restartCopy();
+    await diagnostic();
+    logged = reopen().get(run.id);
+  };
+  await job.done;
+  const saved = restarted.get(run.id);
+  for (const snapshot of [saved, logged]) {
+    assert.equal(snapshot.status, 'failed');
+    assert.ok(snapshot.finished);
+    assert.equal(snapshot.budgetStop, true);
+    assert.ok(snapshot.checkpoint);
+    assert.equal(snapshot.checkpoint, run.checkpoint);
+    assert.equal(snapshot.tokensUsed, 10);
+  }
+  assert.equal(logged.files[0].diagnostic, true);
+  assert.throws(() => restarted.retry(run.id), /increase/);
+  const change = { tokenBudget: 30, reason: 'Finish writer after restart' };
+  const resumed = restarted.retry(run.id, change);
+  await until(resumed, 'waiting');
+  assert.equal(resumed.results.code.attempt, 2);
+  restarted.action(run.id, 'approve', resumed.gate, '', 1);
+  await until(resumed, 'completed');
+
+  // Reproduce the older on-disk state immediately after diagnostic logging.
+  logged.status = 'running';
+  delete logged.finished;
+  await writeFile(join(engine.root, 'runs', run.id, 'run.json'), JSON.stringify(logged));
+  const legacy = reopen();
+  assert.equal(legacy.get(run.id).status, 'interrupted');
+  assert.throws(() => legacy.retry(run.id), /increase/);
+  const recovered = legacy.retry(run.id, change);
+  await until(recovered, 'waiting');
+  assert.equal(recovered.budgetChanges[0].patchId, logged.checkpoint);
+  legacy.action(run.id, 'approve', recovered.gate, '', 1);
+  await until(recovered, 'completed');
+});
+
+test('restart during budget checkpoint verification preserves the failed run for explicit recovery', async (t) => {
+  let calls = 0;
+  const { engine, request, restartCopy } = await fixture(t, {
+    runCodex: async ({ onUsage }) => {
+      if (++calls === 2) onUsage(tokens(9));
+      return { text: 'PASS', usage: tokens(1) };
+    },
+  });
+  const cfg = structuredClone(engine.config);
+  cfg.factories[0].tokenBudget = 10;
+  const run = engine.start({ ...request, revision: engine.save(cfg).revision });
+  await until(run, 'failed');
+  const change = { tokenBudget: 30, reason: 'Finish interrupted writer' };
+  let finishVerification;
+  engine.services.createPatch = () => new Promise((resolve) => { finishVerification = resolve; });
+  engine.retry(run.id, change);
+  const verifying = engine.active.done;
+  let restarted;
+  try {
+    assert.equal(typeof finishVerification, 'function');
+    engine.action(run.id, 'pause');
+    restarted = await restartCopy();
+  } finally {
+    finishVerification?.('different patch');
+    await verifying;
+  }
+
+  const saved = restarted.get(run.id);
+  assert.equal(saved.status, 'failed');
+  assert.equal(saved.budgetStop, true);
+  assert.equal(saved.checkpoint, run.checkpoint);
+  assert.equal(saved.budgetLimit, 10);
+  assert.equal(saved.budgetChanges?.length ?? 0, 0);
+  assert.equal(calls, 2);
+  assert.throws(() => restarted.retry(run.id), /increase/);
+  const resumed = restarted.retry(run.id, change);
+  await until(resumed, 'waiting');
+  assert.equal(resumed.results.code.attempt, 2);
+  assert.equal(resumed.budgetChanges.length, 1);
+  restarted.action(run.id, 'approve', resumed.gate, '', 1);
+  await until(resumed, 'completed');
+});
+
+test('retry requests bind an increase to the measured stop seen when opening the dialog', async (t) => {
+  let calls = 0, patch = '';
+  const { engine, request } = await fixture(t, {
+    createPatch: async () => patch,
+    runCodex: async ({ onUsage }) => {
+      if (++calls === 2 || calls === 3) {
+        patch = 'writer edit ' + calls;
+        onUsage(tokens(calls === 2 ? 9 : 10));
+      }
+      return { text: 'PASS', usage: tokens(1) };
+    },
+  });
+  const cfg = structuredClone(engine.config);
+  cfg.factories[0].tokenBudget = 10;
+  const run = engine.start({ ...request, revision: engine.save(cfg).revision });
+  await until(run, 'failed');
+  const observe = ({ checkpoint, budgetLimit, tokensUsed }) => ({ checkpoint, budgetLimit, tokensUsed });
+  const change = { id: run.id, tokenBudget: 40, reason: 'Finish writer' };
+  assert.throws(() => engine.retryRequest(change), /missing budget stop/);
+  const pending = { ...change, observedStop: observe(run) };
+  const second = engine.retryRequest({ ...pending, tokenBudget: 20 });
+  await until(second, 'failed');
+  assert.equal(second.tokensUsed, 20);
+  assert.notEqual(second.checkpoint, pending.observedStop.checkpoint);
+  assert.throws(() => engine.retryRequest(pending), /Stale/);
+  const current = observe(second);
+  for (const key of Object.keys(current)) {
+    const observedStop = { ...current, [key]: pending.observedStop[key] };
+    assert.throws(() => engine.retryRequest({ ...change, observedStop }), /Stale/);
+  }
+  assert.equal(calls, 3);
+  assert.equal(engine.artifact(run.id, 'patch').data, patch);
+  const resumed = engine.retryRequest({ ...change, observedStop: current });
+  await until(resumed, 'waiting');
+  assert.deepEqual(resumed.budgetChanges.map(({ to }) => to), [20, 40]);
+  engine.action(run.id, 'approve', resumed.gate, '', 1);
+  await until(resumed, 'completed');
+});
+
+test('live cumulative stop preserves edits, verifies the checkpoint and audits only a valid increase', async (t) => {
+  let patch = '', calls = 0, checks = 0, workspace;
+  const { engine, request, reopen } = await fixture(t, {
+    createPatch: async () => patch,
+    runCheck: async () => { checks++; return 'OK'; },
+    runCodex: async ({ onUsage, cwd }) => {
+      calls++;
+      onUsage(tokens(1));
+      if (calls === 2) {
+        workspace = cwd;
+        patch = 'unfinished writer edit';
+        onUsage(tokens(3, 1));
+        assert.equal(reopen().get(run.id).tokensUsed, 6);
+        onUsage(tokens(6, 2));
+        assert.fail('must interrupt synchronously');
+      }
+      if (calls === 3) {
+        assert.equal(cwd, workspace);
+        assert.equal(patch, 'unfinished writer edit');
+        patch += ' completed';
+      }
+      onUsage(tokens(1, 1));
+      return { text: 'PASS', usage: tokens(1, 1) };
+    },
+  });
+  const cfg = structuredClone(engine.config);
+  Object.assign(cfg.factories[0], { tokenBudget: 12, reviewReserve: 2 });
+  const run = engine.start({ ...request, revision: engine.save(cfg).revision });
+  await until(run, 'failed');
+  assert.equal(run.tokensUsed, 10);
+  assert.equal(run.tokensRemaining, 2);
+  assert.match(run.results.code.error, /review/);
+  assert.equal(calls, 2);
+  assert.throws(() => engine.retry(run.id), /increase/);
+  for (const tokenBudget of [12, 13.5, 100000001])
+    assert.throws(() => engine.retry(run.id, { tokenBudget, reason: 'finish' }), /budget/);
+  assert.throws(() => engine.retry(run.id, { tokenBudget: 30, reason: ' ' }), /reason/);
+  const change = { tokenBudget: 30, reason: 'finish verification' };
+  const diagnostic = engine.artifact(run.id, 'patch');
+  assert.deepEqual(diagnostic, { name: 'diagnostic.patch', data: 'unfinished writer edit' });
+  patch = 'tampered';
+  const stale = engine.retry(run.id, change);
+  await until(stale, 'failed');
+  assert.match(stale.events.at(-1).message, /checkpoint/);
+  assert.equal(stale.budgetLimit, 12);
+  assert.equal(stale.budgetChanges?.length ?? 0, 0);
+  assert.deepEqual(reopen().artifact(run.id, 'patch'), diagnostic);
+  assert.equal(calls, 2);
+  patch = 'unfinished writer edit';
+  const resumed = engine.retry(run.id, change);
+  await until(resumed, 'waiting');
+  assert.ok(checks);
+  assert.equal(calls, 4);
+  assert.equal(resumed.results.code.attempt, 2);
+  assert.equal(resumed.approval, undefined);
+  engine.action(run.id, 'approve', resumed.gate, '', 1);
+  await until(resumed, 'completed');
+  const saved = reopen().get(run.id);
+  assert.equal(saved.tokensUsed, 14);
+  assert.equal(saved.tokensRemaining, 16);
+  assert.equal(saved.factory.tokenBudget, 12);
+  assert.equal(saved.budgetLimit, 30);
+  assert.ok(Date.parse(saved.budgetChanges[0].at));
+  assert.deepEqual(saved.budgetChanges, [{
+    from: 12, to: 30, at: saved.budgetChanges[0].at, spent: 10, reason: change.reason, patchId: run.checkpoint,
+  }]);
+});
+
+test('restart cannot reuse a stale checkpoint during or after failed parallel stop capture', async (t) => {
+  let calls = 0, captures = 0, pending, capturing;
+  const { engine, request, restartCopy, reopen } = await fixture(t, {
+    managedWorkspace: true,
+    createPatch: async () => {
+      if (++captures === 1) return 'prior workspace';
+      capturing = await restartCopy('capturing');
+      throw new Error('capture failed');
+    },
+    runCodex: async ({ onUsage }) => {
+      if (++calls === 1) {
+        await delay(0); // Let the sibling finish before copying the pending snapshot.
+        try {
+          onUsage(tokens(4));
+        } catch (error) {
+          pending = await restartCopy();
+          throw Object.assign(error, { usage: tokens(4) });
+        }
+      }
+      return { text: 'PASS', usage: tokens(1) };
+    },
+  });
+  const cfg = structuredClone(engine.config);
+  const f = cfg.factories[0];
+  Object.assign(f, { tokenBudget: 10, reviewReserve: 2 });
+  const plans = f.layers[1].nodes;
+  plans.push({ ...plans[0], id: 'otherPlan', name: 'Other plan' });
+  const run = engine.start({ ...request, revision: engine.save(cfg).revision });
+  await engine.active.done;
+  assert.equal(calls, 2);
+  assert.equal(captures, 2);
+  assert.equal(pending.get(run.id).results.planJob.meterPending, true);
+  assert.equal(pending.get(run.id).usagePartial, true);
+  assert.equal(capturing.get(run.id).tokensUsed, 5);
+  assert.equal(capturing.get(run.id).results.planJob.status, 'failed');
+  for (const [restored, status] of [[pending, 'interrupted'], [capturing, 'interrupted'], [reopen(), 'failed']]) {
+    const saved = restored.get(run.id);
+    assert.equal(saved.status, status);
+    assert.equal(saved.budgetStop, true);
+    assert.equal(saved.checkpoint, undefined);
+    assert.throws(() => restored.retry(run.id), /increase|Incomplete token usage/);
+    assert.throws(() => restored.retry(run.id, { tokenBudget: 20, reason: 'more' }), /checkpoint/);
+  }
+});
+
+test('a measured reviewer stop cannot checkpoint edits made after verification', async (t) => {
+  let patch = '', checked;
+  const { engine, request, reopen } = await fixture(t, {
+    managedWorkspace: true,
+    createPatch: async () => patch,
+    runCheck: async () => { checked = patch; return 'OK'; },
+    runCodex: async ({ access, prompt, onUsage }) => {
+      if (access === 'workspace-write') patch = 'writer edit';
+      if (prompt.includes('final standalone line')) {
+        patch = 'unverified change';
+        onUsage(tokens(8));
+      }
+      return { text: 'PASS', usage: tokens(1) };
+    },
+  });
+  const cfg = structuredClone(engine.config);
+  cfg.factories[0].tokenBudget = 10;
+  const { layers } = cfg.factories[0];
+  layers.splice(4, 0, { id: 'reviewLayer', name: 'Review', nodes: layers[3].nodes.splice(1) });
+  const run = engine.start({ ...request, revision: engine.save(cfg).revision });
+  await engine.active.done;
+  assert.equal(checked, 'writer edit');
+  assert.equal(run.results.review.budgetStop, true);
+  assert.ok(run.events.some(({ message }) => /Workspace changed/.test(message)));
+  for (const instance of [engine, reopen()]) {
+    assert.equal(instance.get(run.id).checkpoint, undefined);
+    assert.throws(() => instance.retry(run.id), /increase/);
+    assert.throws(() => instance.retry(run.id, { tokenBudget: 20, reason: 'continue' }), /checkpoint/);
+  }
+});
+
+test('parallel workers split the available pool and reconcile late error usage once', async (t) => {
+  let calls = 0;
+  const { engine, request } = await fixture(t, {
+    runCodex: async ({ onUsage }) => {
+      calls++;
+      onUsage(tokens(3));
+      await delay(1);
+      try {
+        onUsage(tokens(4));
+      } catch (error) {
+        throw Object.assign(error, { usage: tokens(6) });
+      }
+      return { text: 'PASS', usage: tokens(4) };
+    },
+  });
+  const cfg = structuredClone(engine.config);
+  const f = cfg.factories[0];
+  f.tokenBudget = 10;
+  f.reviewReserve = 2;
+  const plans = f.layers[1].nodes;
+  plans.push({ ...plans[0], id: 'otherPlan', name: 'Other plan' });
+  const run = engine.start({ ...request, revision: engine.save(cfg).revision });
+  await until(run, 'failed');
+  assert.equal(calls, 2);
+  assert.equal(run.tokensUsed, 12);
+  assert.equal(run.tokensOvershoot, 2);
+  assert.equal(run.results.code, undefined);
+  assert.throws(() => engine.retry(run.id, { tokenBudget: 14, reason: 'more' }), /budget/);
+});
+
+test('a repair writer cannot spend the next independent review reserve', async (t) => {
+  let calls = 0;
+  let resumedPrompt;
+  const { engine, request } = await fixture(t, {
+    runCodex: async ({ onUsage, prompt }) => {
+      calls++;
+      if (calls === 4) resumedPrompt = prompt;
+      const usage = tokens(calls === 3 ? 6 : 1);
+      onUsage(usage);
+      return { text: calls === 3 ? 'Fix the empty case.\nREVISE' : 'PASS', usage };
+    },
+  });
+  const cfg = structuredClone(engine.config);
+  Object.assign(cfg.factories[0], { tokenBudget: 10, reviewReserve: 2 });
+  const run = engine.start({ ...request, revision: engine.save(cfg).revision });
+  await until(run, 'failed');
+  assert.equal(calls, 3);
+  assert.equal(run.repairs, 1);
+  assert.equal(run.results.code.budgetRejected, true);
+  assert.equal(engine.get(run.id).tokensUsed, 8);
+  const resumed = engine.retry(run.id, { tokenBudget: 20, reason: 'Allow repair' });
+  await until(resumed, 'waiting');
+  assert.match(resumedPrompt, /Verification feedback:\n[^\n]*Fix the empty case/);
+  engine.action(run.id, 'reject', resumed.gate);
+  await until(resumed, 'rejected');
+});
+
+test('interrupted repair retains check and review instructions before re-verification', async (t) => {
+  const writers = [], events = [];
+  let reviews = 0;
+  const { engine, request } = await fixture(t, {
+    runCheck: async (_, name) => {
+      if (name === 'changes') {
+        events.push('check');
+        if (!reviews) throw new Error('Malformed patch');
+      }
+      return 'OK';
+    },
+    runCodex: async ({ access, prompt, onUsage }) => {
+      let text = 'PASS';
+      if (access === 'workspace-write') {
+        writers.push(prompt);
+        events.push('writer');
+        if (writers.length === 2) onUsage(tokens(5));
+      } else if (writers.length) {
+        events.push('review');
+        if (++reviews === 1) text = 'Missing boundary coverage.\nREVISE';
+      }
+      onUsage(tokens(1));
+      return { text, usage: tokens(1) };
+    },
+  });
+  const cfg = structuredClone(engine.config);
+  Object.assign(cfg.factories[0], { tokenBudget: 10, reviewReserve: 2 });
+  const run = engine.start({ ...request, revision: engine.save(cfg).revision });
+  await until(run, 'failed');
+  assert.equal(writers.length, 2);
+  const instructions = run.results.code.feedback.message;
+  assert.match(instructions, /Malformed patch/);
+  assert.match(instructions, /Missing boundary coverage/);
+  events.length = 0;
+  const resumed = engine.retry(run.id, { tokenBudget: 20, reason: 'Finish repair' });
+  await until(resumed, 'waiting');
+  assert.ok(writers[2].includes('Verification feedback:\n' + instructions));
+  assert.deepEqual(events, ['writer', 'check', 'review']);
+  assert.equal(resumed.repairs, 1);
+  engine.action(run.id, 'reject', resumed.gate);
+  await until(resumed, 'rejected');
+});
+
+test('reserve denial and incomplete final telemetry cannot start a writer', async (t) => {
+  let complete = true;
+  const { engine, request } = await fixture(t, {
+    runCodex: async ({ onUsage }) => {
+      if (complete) return { text: 'PASS', usage: tokens(8) };
+      onUsage(tokens(3));
+      return { text: 'PASS' };
+    },
+  });
+  const cfg = structuredClone(engine.config);
+  const f = cfg.factories[0];
+  f.tokenBudget = 10;
+  for (const reviewReserve of [-1, 1.5, 10]) {
+    f.reviewReserve = reviewReserve;
+    assert.throws(() => engine.save(cfg), /reserve/);
+  }
+  f.reviewReserve = 2;
+  request.revision = engine.save(cfg).revision;
+  const denied = engine.start(request);
+  await until(denied, 'failed');
+  assert.equal(denied.results.code.budgetRejected, true);
+  assert.match(denied.results.code.error, /review/);
+  complete = false;
+  const missing = engine.start(request);
+  await until(missing, 'failed');
+  assert.equal(missing.usagePartial, true);
+  assert.equal(missing.tokensUsed, 3);
+  assert.equal(missing.results.code, undefined);
+  assert.throws(() => engine.retry(missing.id, { tokenBudget: 20, reason: 'more' }), /measured/);
+});
+
+test('a budget interrupt without turn completion retains late usage but cannot resume after restart', async (t) => {
+  const { engine, request, reopen } = await fixture(t, {
+    runCodex: async ({ onUsage }) => {
+      try {
+        onUsage(tokens(3, 2));
+      } catch (error) {
+        throw Object.assign(error, { usage: tokens(3, 4), usagePartial: true });
+      }
+      assert.fail('expected a live budget interrupt');
+    },
+  });
+  const cfg = structuredClone(engine.config);
+  cfg.factories[0].tokenBudget = 5;
+  const run = engine.start({ ...request, revision: engine.save(cfg).revision });
+  await until(run, 'failed');
+  for (const instance of [engine, reopen()]) {
+    const saved = instance.get(run.id);
+    assert.equal(saved.budgetStop, true);
+    assert.equal(saved.tokensUsed, 7);
+    assert.equal(saved.results.planJob.usagePartial, true);
+    assert.equal(saved.usagePartial, true);
+    assert.equal(saved.checkpoint, undefined);
+    assert.throws(() => instance.retry(run.id), /increase/);
+    assert.throws(() => instance.retry(run.id, { tokenBudget: 20, reason: 'finish' }), /measured/);
+  }
+});
+
+test('a lost or regressive final report retains lower bounds and stays incomplete after retry and restart', async (t) => {
+  let calls = 0;
+  const { engine, request, reopen } = await fixture(t, {
+    runCodex: async ({ onUsage }) => {
+      calls++;
+      onUsage(tokens(3, 2));
+      return { text: 'PASS', usage: calls === 1 ? undefined : tokens(4, 1) };
+    },
+  });
+  const cfg = structuredClone(engine.config);
+  cfg.factories[0].tokenBudget = 50;
+  request.revision = engine.save(cfg).revision;
+  for (const expectedCalls of [1, 2]) {
+    const failed = engine.start(request);
+    await until(failed, 'failed');
+    const saved = engine.get(failed.id);
+    assert.equal(saved.results.planJob.usagePartial, true);
+    // Rebuild from retained attempts even if the outer flag is missing.
+    delete saved.usagePartial;
+    await writeFile(join(engine.root, 'runs', failed.id, 'run.json'), JSON.stringify(saved));
+    const restarted = reopen();
+    const resumed = restarted.retry(failed.id);
+    await until(resumed, 'failed');
+    assert.equal(calls, expectedCalls);
+    assert.equal(resumed.usagePartial, true);
+    const summary = summarizeRun(restarted.get(failed.id));
+    assert.equal(summary.tokens, 5);
+    assert.equal(summary.cached, 3);
+    assert.equal(summary.partial, true);
+    assert.equal(summary.cachePartial, true);
+    const [row] = analyzeRuns([summary]).agentUsage;
+    assert.equal(row.tokens, 5);
+    assert.equal(row.partial, true);
+    assert.equal(row.usagePartial, true);
+  }
+});
+
 test('a pending pause takes effect before starting a repair writer', async (t) => {
   const started = Promise.withResolvers();
   const release = Promise.withResolvers();
@@ -919,6 +1394,143 @@ test('repair includes check and review feedback, re-verifies, then respects reje
   assert.throws(() => engine.action(run.id, 'approve'));
   assert.equal(run.results.handoff, undefined);
   assert.throws(() => engine.artifact(run.id, 'report'));
+});
+
+async function exhaustedReview(t, configure = () => {}, details = '') {
+  const writers = [];
+  let reviews = 0;
+  const { engine, request } = await fixture(t, {
+    managedWorkspace: true,
+    prepareWorkspace: async (dir) => {
+      const cwd = join(dir, 'workspace');
+      await mkdir(cwd);
+      await writeFile(join(dir, 'baseline'), 'test');
+      return { cwd, revision: 'frozen' };
+    },
+    createPatch: async () => 'patch ' + writers.length,
+    runUtility: async () => ({ branch: writers.length > 3 ? 'yes' : 'no', text: 'classified' }),
+    runCodex: async ({ access, prompt }) => {
+      if (access === 'workspace-write') writers.push(prompt);
+      const text = prompt.includes('final standalone line') && writers.length <= 3
+        ? 'Finding ' + ++reviews + ': missing coverage.' + details + '\nREVISE' : 'PASS';
+      return { text, usage: tokens(1) };
+    },
+  });
+  const factory = { ...routedTemplate(), tokenBudget: 100, reviewReserve: 5 };
+  configure(factory);
+  const run = engine.start({ ...request, snapshot: { factory, agents: engine.config.agents, revision: request.revision } });
+  await until(run, 'failed');
+  const action = {
+    reviewId: 'review', attempt: run.results.review.attempt, patchId: run.checkpoint, reason: 'Cover the reported case.',
+  };
+  return { engine, run, writers, action };
+}
+
+test('explicit developer return replays the latest independent findings, routes, verifies and waits for fresh approval', async (t) => {
+  const { engine, run, writers, action } = await exhaustedReview(t);
+  assert.equal(run.repairs, 2);
+  assert.equal(developerReturn(run).writer.id, 'code');
+  const ordinary = engine.retry(run.id);
+  await until(ordinary, 'failed');
+  assert.equal(writers.length, 3, 'ordinary resume never authorizes extra editing');
+  assert.throws(() => engine.retry(run.id, { returnToDeveloper: action }), /Stale/);
+  action.attempt = ordinary.results.review.attempt;
+  const resumed = engine.retry(run.id, { returnToDeveloper: action });
+  await until(resumed, 'waiting');
+  assert.equal(writers.length, 4);
+  assert.match(writers.at(-1), /Finding 4: missing coverage\.\nREVISE/);
+  assert.equal(resumed.repairs, 2);
+  assert.equal(resumed.retryCount, 2);
+  assert.equal(resumed.tokensUsed, 10);
+  assert.equal(resumed.budgetLimit, 100);
+  assert.equal(resumed.results.planJob.attempt, 1);
+  assert.equal(resumed.results.classify.attempt, 4);
+  assert.equal(resumed.results.tests.status, 'skipped');
+  assert.equal(resumed.results.docsPatch.status, 'completed');
+  assert.equal(resumed.results.review.attempt, 5);
+  assert.equal(resumed.results.review.status, 'completed');
+  assert.equal(resumed.canRevise, false);
+  assert.equal(resumed.results.handoff, undefined);
+  engine.action(run.id, 'approve', resumed.gate, '', 1);
+  await until(resumed, 'completed');
+  const report = JSON.parse(engine.artifact(run.id, 'report').data);
+  assert.deepEqual(report.retries.at(-1).returnToDeveloper, { ...action, writerId: 'code', step: 2 });
+  assert.notEqual(report.patchId, action.patchId);
+});
+
+test('developer return retains the terminal REVISE beyond the stored review excerpt', async (t) => {
+  const { engine, run, writers, action } = await exhaustedReview(t, undefined, 'x'.repeat(21000));
+  assert.match(run.results.review.text, /\[truncated\]$/);
+  assert.equal(run.results.review.verdict, 'REVISE');
+  const resumed = engine.retry(run.id, { returnToDeveloper: action });
+  await until(resumed, 'waiting');
+  assert.match(writers.at(-1), /Finding 3: missing coverage/);
+  assert.equal(resumed.results.review.verdict, 'PASS');
+  engine.action(run.id, 'reject', resumed.gate);
+  await until(resumed, 'rejected');
+});
+
+test('developer return cannot bypass policy, budget, stale evidence or checkpoint validation', async (t) => {
+  const { engine, run, writers, action } = await exhaustedReview(t);
+  for (const changes of [
+    { mode: 'preview' }, { status: 'rejected' }, { repairs: 1 }, { budgetStop: true }, { usagePartial: true },
+    { factory: { ...run.factory, repair: false } }, { checkpoint: null }, { files: [] },
+    { results: { ...run.results, review: { ...run.results.review, text: 'No explicit PASS verdict.' } } },
+  ]) assert.equal(developerReturn({ ...run, ...changes }), undefined);
+  for (const changes of [{ reason: '  ' }, { reviewId: 'tests' }, { patchId: 'wrong' }, { attempt: undefined }])
+    assert.throws(() => engine.retry(run.id, { returnToDeveloper: { ...action, ...changes } }), /Reason|Stale/);
+  assert.throws(() => engine.retry(run.id, { returnToDeveloper: action, tokenBudget: 200 }), /budget change/);
+  assert.equal(engine.get(run.id).retryCount, 0);
+  engine.services.createPatch = async () => 'workspace drift';
+  const failed = engine.retry(run.id, { returnToDeveloper: action });
+  await until(failed, 'failed');
+  assert.match(failed.events.at(-1).message, /Workspace changed/);
+  assert.equal(failed.feedback.length, 2);
+  assert.equal(engine.artifact(run.id, 'patch').data, 'patch 3');
+  await writeFile(join(dirname(run.workspace), 'diagnostic.patch'), 'altered');
+  assert.throws(() => engine.retry(run.id, { returnToDeveloper: action }), /diagnostic patch/);
+  assert.equal(writers.length, 3);
+});
+
+test('developer return requires fresh approval only on the selected route', async (t) => {
+  const { engine, run, action } = await exhaustedReview(t, (factory) => {
+    const signoff = factory.layers.at(-2).nodes[0];
+    factory.layers.splice(-1, 0, {
+      id: 'docsApproval', name: 'Docs approval',
+      nodes: [{ ...signoff, id: 'docsGate', name: 'Docs signoff' }],
+    });
+    factory.edges.push(
+      { from: 'classify', to: 'signoff', when: 'no' },
+      { from: 'classify', to: 'docsGate', when: 'yes' },
+      { from: 'review', to: 'docsGate', when: 'success' },
+      { from: 'docsGate', to: 'handoff', when: 'success' },
+    );
+    factory.layers.at(-1).nodes[0].join = 'any';
+  });
+  const resumed = engine.retry(run.id, { returnToDeveloper: action });
+  await until(resumed, 'waiting');
+  assert.equal(resumed.results.review.verdict, 'PASS');
+  assert.equal(resumed.results.signoff.status, 'skipped');
+  assert.equal(resumed.gate, 'docsGate');
+  assert.equal(resumed.results.handoff, undefined);
+  assert.throws(() => engine.action(run.id, 'approve', 'signoff', '', 1), /not pending/);
+  engine.action(run.id, 'approve', 'docsGate', '', 1);
+  await until(resumed, 'completed');
+  assert.equal(resumed.results.docsGate.status, 'completed');
+  assert.equal(resumed.results.handoff.status, 'completed');
+});
+
+test('rerouting after developer return cannot skip the requesting reviewer', async (t) => {
+  const { engine, run, action } = await exhaustedReview(t, (factory) => {
+    factory.edges.find((edge) => edge.from === 'docsPatch').to = 'signoff';
+    delete factory.layers.at(-3).nodes[0].contextIds;
+    factory.layers.at(-2).nodes[0].join = 'any';
+  });
+  const resumed = engine.retry(run.id, { returnToDeveloper: action });
+  await until(resumed, 'failed');
+  assert.equal(resumed.results.review.status, 'skipped');
+  assert.match(resumed.results.signoff.error, /requires a fresh Code review/);
+  assert.equal(resumed.results.handoff, undefined);
 });
 
 test('repeated failed checks stop after one repair, or none when disabled', async (t) => {

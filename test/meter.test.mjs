@@ -166,8 +166,30 @@ test('threshold cancellation interrupts the matching turn, records late usage an
   });
   await assert.rejects(run, (error) => error === limit && error.budget);
   assert.deepEqual(limit.usage, counted);
+  assert.ok(!limit.usagePartial);
   assert.equal(requests[2].params.sandbox, 'workspace-write');
   assert.deepEqual(requests.at(-1), { id: 4, method: 'turn/interrupt', params: ids });
+});
+
+test('completion cannot erase regressive or malformed usage after interruption', async (t) => {
+  for (const late of [
+    { inputTokens: 5, outputTokens: 2 },
+    { inputTokens: 7, outputTokens: 2 },
+    { inputTokens: 6, outputTokens: -1 },
+    { outputTokens: 4 },
+  ]) {
+    const limit = Object.assign(new Error('Limit reached'), { budget: true });
+    const { run } = session(t, {
+      onUsage: () => {
+        throw limit;
+      },
+      events: [usage({ inputTokens: 4, outputTokens: 1 })],
+      interrupt: [usage({ inputTokens: 6, outputTokens: 3 }), usage(late), finish()],
+    });
+    await assert.rejects(run, (error) => error === limit);
+    assert.deepEqual(limit.usage, { input_tokens: 6, output_tokens: 3 });
+    assert.equal(limit.usagePartial, true);
+  }
 });
 
 test('true zero is preserved; invalid or absent counters are not zero-filled; lastAgentMessage fallback', async (t) => {

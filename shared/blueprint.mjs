@@ -74,6 +74,7 @@ export const example = {
   repair: true,
   maxRepairs: 1,
   tokenBudget: 0,
+  reviewReserve: 0,
   layers: [
     {
       id: 'intake',
@@ -209,6 +210,34 @@ export function routedTemplate() {
 export const defaultConfig = () => structuredClone({ revision: 1, agents: starterAgents, factories: [example] });
 export const allNodes = (factory) => factory.layers.flatMap((layer) => layer.nodes);
 export const byId = (list, id) => list.find((item) => item.id === id);
+
+export function reviewVerdict(text) {
+  return text.trim().split(/\r?\n/).at(-1).replace(/[*_\x60.]/g, '').trim();
+}
+
+// Resolve only an unambiguous, exhausted review from the frozen run. The
+// operator can request another attempt, never select a different writer.
+export function developerReturn(run) {
+  if (run?.status !== 'failed' || run.mode !== 'live' || !run.checkpoint || run.budgetStop ||
+      !run.files?.some((file) => file.kind === 'patch' && file.diagnostic)) return;
+  const factory = run.factory;
+  const limit = factory.maxRepairs ?? 1;
+  if (!factory.repair || !limit || run.repairs !== limit || (factory.tokenBudget && run.usagePartial)) return;
+  const failures = allNodes(factory).filter((node) => run.results[node.id]?.status === 'failed');
+  const review = failures[0];
+  if (failures.length !== 1 || !factory.layers[run.step]?.nodes.includes(review) ||
+      review.type !== 'agent' || !review.review || byId(run.agents, review.agentId)?.access !== 'read-only') return;
+  const result = run.results[review.id];
+  const verdict = result.textTruncated ? result.verdict : reviewVerdict(result.text || '');
+  if (!result.repairable || verdict !== 'REVISE' || !Number.isInteger(result.attempt)) return;
+  if (result.verdict !== undefined && result.verdict !== verdict) return;
+  const writer = review.repairTo ? byId(allNodes(factory), review.repairTo) : factory.layers[run.step - 1]?.nodes[0];
+  if (writer?.type !== 'agent' || byId(run.agents, writer.agentId)?.access !== 'workspace-write' ||
+      run.results[writer.id]?.status !== 'completed') return;
+  const step = factory.layers.findIndex((layer) => layer.nodes.includes(writer));
+  if (step >= 0 && step < run.step) return { review, writer, step, attempt: result.attempt };
+}
+
 // Run only on a copied draft after moving/removing nodes. Keep manual routing
 // manual, including an empty edge list; never reconnect around a deleted gate.
 export function pruneReferences(factory, agents) {
@@ -313,6 +342,12 @@ function validateFactoryOptions(f) {
     ensure(
       Number.isSafeInteger(f.tokenBudget) && f.tokenBudget >= 0 && f.tokenBudget <= 100_000_000,
       'Set the token budget to an integer between 0 and 100,000,000.',
+    );
+  if (f.reviewReserve !== undefined)
+    ensure(
+      Number.isSafeInteger(f.reviewReserve) && f.reviewReserve >= 0 &&
+        (!f.reviewReserve || f.reviewReserve < f.tokenBudget),
+      'Review reserve must be zero or a positive integer below the token budget.',
     );
   if (f.requireApproval !== undefined)
     ensure(typeof f.requireApproval === 'boolean', 'Choose whether approval is mandatory.');

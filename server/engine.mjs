@@ -16,6 +16,8 @@ import {
   allNodes,
   checks,
   defaultConfig,
+  developerReturn,
+  reviewVerdict,
   ensure,
   validateConfig,
   validateStart,
@@ -41,6 +43,14 @@ const clip = (value, size = 6000) => (value.length <= size ? value : value.slice
 const digest = (patch) => createHash('sha256').update(patch).digest('hex');
 const elapsed = (start) => (start ? Math.max(0, Date.now() - Date.parse(start)) : 0);
 
+function budgetState(r) {
+  if (r.mode !== 'live' || !r.factory.tokenBudget) return;
+  r.budgetLimit ??= r.factory.tokenBudget;
+  const left = r.budgetLimit - (r.tokensUsed ?? 0);
+  r.tokensRemaining = Math.max(0, left);
+  r.tokensOvershoot = Math.max(0, -left);
+}
+
 function accountAttempt(r, step) {
   step.usage = cleanUsage(step.usage);
   if (step.usage?.input_tokens == null || step.usage.output_tokens == null) r.usagePartial = true;
@@ -54,12 +64,19 @@ function reconcileUsage(r) {
   r.tokensUsed = null;
   for (const node of r.factory.layers.flatMap((layer) => layer.nodes)) {
     if (node.type !== 'agent') continue;
+    // Older interrupted runs could persist the node failure before the run stop.
+    if (!r.budgetStop && r.results[node.id]?.budgetStop) {
+      r.budgetStop = true;
+      delete r.checkpoint;
+    }
     const latest = r.results[node.id] ?? r.invalidated?.[node.id];
     for (let step = latest; step; step = step.previous) {
       if (step.status === 'skipped' || rejectedBeforeDispatch(step)) continue;
       accountAttempt(r, step);
+      if (step.meterPending || step.usagePartial) r.usagePartial = true;
     }
   }
+  budgetState(r);
 }
 
 function checkUsage(r) {
@@ -238,19 +255,58 @@ export class FactoryEngine {
     mkdirSync(dir);
     return this.dispatch(r, dir);
   }
-  dispatch(r, dir, retryStep) {
+  dispatch(r, dir, retryStep, increase, manual) {
     const job = new Job(this, r, dir);
     this.active = job;
     this.history = [badge(r), ...this.history.filter((item) => item.id !== r.id)];
-    job.done = job.execute(retryStep);
+    job.done = job.execute(retryStep, increase, manual);
     return r;
   }
-  retry(id) {
+  retryRequest(data) {
+    // HTTP callers must identify the stop; trusted local retry callers may omit it.
+    return this.retry(data.id, { ...data, observedStop: data.observedStop ?? null });
+  }
+
+  retry(id, { tokenBudget, reason, returnToDeveloper, observedStop } = {}) {
     ensure(!this.active, 'Another factory is running.');
     const saved = this.get(id);
     ensure(resumable.includes(saved.status), 'Only failed, rejected or interrupted runs can resume.');
     ensure(this.canStart(saved.factory), 'This project already has a run waiting for approval.');
     const r = { ...executionState(), ...saved };
+    ensure(!Object.values(r.results).some((step) => step.meterPending),
+      'Incomplete token usage; no safe budget checkpoint. Start a fresh run.');
+    let manual;
+    if (returnToDeveloper !== undefined) {
+      ensure(tokenBudget === undefined && reason === undefined, 'Cannot combine a developer return with a budget change.');
+      const target = developerReturn(r);
+      ensure(target && this.services.managedWorkspace, 'No exhausted independent review is eligible for return.');
+      ensure(returnToDeveloper?.reviewId === target.review.id && returnToDeveloper.attempt === target.attempt &&
+        returnToDeveloper.patchId === r.checkpoint, 'Stale review or checkpoint. Reload the failed run.');
+      validText(returnToDeveloper.reason, 'Reason for developer return', 1000);
+      manual = {
+        reviewId: target.review.id, attempt: target.attempt, patchId: r.checkpoint,
+        writerId: target.writer.id, step: target.step, reason: returnToDeveloper.reason.trim(),
+      };
+    }
+    let increase;
+    if (tokenBudget !== undefined || reason !== undefined) {
+      // Older runs could restart after saving the stop but before marking it failed.
+      ensure(['failed', 'interrupted'].includes(r.status) && r.mode === 'live' && r.budgetStop && !r.usagePartial &&
+        r.tokensUsed != null && r.checkpoint, 'Only a measured budget stop with a checkpoint can be increased.');
+      if (observedStop !== undefined)
+        ensure(observedStop?.checkpoint === r.checkpoint && observedStop.budgetLimit === r.budgetLimit &&
+          observedStop.tokensUsed === r.tokensUsed, 'Stale or missing budget stop. Reload the failed run.');
+      ensure(Number.isSafeInteger(tokenBudget) && tokenBudget <= 100_000_000 &&
+        tokenBudget > r.budgetLimit && tokenBudget > r.tokensUsed + (r.factory.reviewReserve || 0),
+        'New token budget must exceed the previous budget and spent tokens plus review reserve, up to 100,000,000.');
+      ensure(typeof reason === 'string' && reason.trim(), 'Give a reason for the budget increase.');
+      increase = { from: r.budgetLimit, to: tokenBudget, spent: r.tokensUsed, reason: reason.trim(), patchId: r.checkpoint };
+    } else if (r.budgetStop) {
+      // Preserve the failed, pre-dispatch retry record at an exhausted cap.
+      ensure(r.checkpoint && !r.usagePartial && !r.tokensRemaining && r.factory.layers[r.step].nodes.length === 1 &&
+        r.results[r.factory.layers[r.step].nodes[0].id]?.budgetRejected,
+        'A token budget increase and reason are required to resume.');
+    }
     const dir = join(this.root, 'runs', r.id);
     validateStart(r.factory, r.brief, r.criteria, r.agents);
     if (r.mode === 'live') {
@@ -272,18 +328,13 @@ export class FactoryEngine {
           );
       }
     }
-    if (r.files.some((file) => file.diagnostic)) {
-      const diagnostic = join(dir, 'diagnostic.patch');
-      if (existsSync(diagnostic)) unlinkSync(diagnostic);
-      r.files = r.files.filter((file) => !file.diagnostic);
-    }
     const layers = r.factory.layers;
     // Resume from the first unresolved layer, not a freshly edited draft.
     // A prior approval, even if it immediately preceded a crash, is never reused.
     let step = layers.findIndex((layer) =>
       layer.nodes.some((n) => !['completed', 'skipped'].includes(r.results[n.id]?.status)),
     );
-    if (step < 0) step = r.step;
+    if (step < 0 || r.budgetStop) step = r.step;
     const priorGate = layers.findLastIndex(
       (layer, i) =>
         i <= step && layer.nodes.some((n) => n.type === 'gate' && r.results[n.id]?.status === 'completed'),
@@ -301,6 +352,13 @@ export class FactoryEngine {
         ),
       );
     if (priorGate >= 0 && !laterWrite && !layers[step].nodes.some((n) => n.type === 'gate')) step = priorGate;
+    if (manual) {
+      const path = join(dir, 'diagnostic.patch');
+      ensure(existsSync(path) && digest(readFileSync(path)) === manual.patchId,
+        'The diagnostic patch no longer matches this checkpoint.');
+      step = manual.step;
+    }
+    ensure(!r.budgetStop || increase || step === r.step, 'A token budget increase is required to resume.');
     r.retries.push({ status: r.status, finished: r.finished, step, resumed: now() });
     r.idleMs += elapsed(r.finished);
     r.retryCount++;
@@ -309,7 +367,8 @@ export class FactoryEngine {
     r.status = 'running';
     r.gate = null;
     r.pause = false;
-    return this.dispatch(r, dir, step);
+    delete r.approval;
+    return this.dispatch(r, dir, step, increase, manual);
   }
   action(id, action, expectedGateId, comment = '', attempt) {
     const parked = this.parked.get(id);
@@ -361,7 +420,9 @@ class Job {
     this.cwd = r.workspace;
   }
   update() {
-    store(join(this.dir, 'run.json'), this.r);
+    budgetState(this.r);
+    // Even pause/resume logs must leave the failed checkpoint intact on disk.
+    if (!this.verifyingBudget) store(join(this.dir, 'run.json'), this.r);
     const index = this.engine.history.findIndex((item) => item.id === this.r.id);
     this.engine.history[index] = badge(this.r);
   }
@@ -504,18 +565,68 @@ class Job {
         };
       });
   }
-  async execute(retryStep) {
+  // Allocate once before dispatch so parallel workers cannot claim the same tokens.
+  allocate(nodes) {
+    const r = this.r;
+    if (!r.budgetLimit) return;
+    const agents = nodes.filter((n) => n.type === 'agent' && incomingFor(n, this.edges, r.results).run);
+    const reviewers = agents.filter((n) => n.review);
+    const pending = reviewers.length || this.layers.slice(r.step + 1).some((layer) =>
+      layer.nodes.some((n) => n.type === 'agent' && n.review));
+    const reserve = pending ? r.factory.reviewReserve || 0 : 0;
+    const pool = Math.max(0, r.tokensRemaining - reserve);
+    this.allocations = new Map(agents.map((n, index) => {
+      const share = Math.floor(pool / agents.length) + Number(index < pool % agents.length);
+      const extra = n.review ? Math.floor(Math.min(reserve, r.tokensRemaining) / reviewers.length) : 0;
+      return [n.id, { allowance: share + extra, reserve: n.review || reviewers.length ? 0 : reserve }];
+    }));
+  }
+
+  finishRun() {
+    const r = this.r;
+    r.finished ??= now();
+    r.pause = false;
+    r.gate = null;
+    r.canRevise = false;
+    this.update();
+  }
+
+  async execute(retryStep, increase, manual) {
     const r = this.r;
     try {
       let i = retryStep ?? 0;
       if (retryStep !== undefined) {
+        this.verifyingBudget = Boolean(r.budgetStop || manual);
         checkUsage(r);
         this.log('Engine', 'Resuming frozen revision ' + r.revision + ' at ' + this.layers[i].name + '.');
         if (r.mode === 'live' && r.checkpoint) {
           const current = digest(await this.s.createPatch(this.cwd, this.signal));
           ensure(current === r.checkpoint, 'Workspace changed since the checkpoint. Start a fresh run.');
         }
+        this.signal.throwIfAborted();
+        if (r.files.some((file) => file.diagnostic)) {
+          const diagnostic = join(this.dir, 'diagnostic.patch');
+          if (existsSync(diagnostic)) unlinkSync(diagnostic);
+          r.files = r.files.filter((file) => !file.diagnostic);
+        }
+        if (increase) {
+          (r.budgetChanges ??= []).push({ ...increase, at: now() });
+          r.budgetLimit = increase.to;
+          delete r.budgetStop;
+          budgetState(r);
+        }
+        if (manual) {
+          const review = byId(this.nodes, manual.reviewId);
+          r.retries.at(-1).returnToDeveloper = manual;
+          r.feedback.push({
+            to: manual.writerId, fromIds: [review.id], time: now(),
+            attempt: r.results[manual.writerId].attempt + 1,
+            message: review.name + ': ' + r.results[review.id].text,
+          });
+        }
+        this.verifyingBudget = false;
         this.invalidate(i);
+        if (manual) this.log('Engine', 'Operator returned review to developer: ' + manual.reason, 'warn');
       } else
         this.log(
           'Engine',
@@ -528,11 +639,14 @@ class Job {
         if (r.pause) await this.wait('paused');
         r.step = i;
         const nodes = this.layers[i].nodes;
+        this.allocate(nodes);
         const results = await Promise.allSettled(nodes.map((n) => this.dispatchNode(n)));
         this.signal.throwIfAborted();
         const failures = results.flatMap((res, index) =>
           res.status === 'rejected' ? [{ n: nodes[index], error: res.reason }] : [],
         );
+        const stop = failures.find(({ error }) => error.budget);
+        if (stop) throw stop.error;
         const feedback = this.repair(i, failures);
         if (feedback) {
           const writer = byId(this.nodes, feedback[0].to);
@@ -568,21 +682,34 @@ class Job {
         'success',
       );
     } catch (e) {
+      if (e.measuredStop && !r.usagePartial && !this.signal.aborted) {
+        try {
+          const current = digest(await this.s.createPatch(this.cwd, this.signal));
+          if (this.stopCheckpoint && current !== this.stopCheckpoint)
+            this.log('Engine', 'Workspace changed since the checkpoint. Start a fresh run.', 'error');
+          else r.checkpoint = current;
+        } catch {
+          this.log('Engine', 'Cannot capture budget checkpoint. Start a fresh run.', 'error');
+        }
+        // Diagnostic capture can yield and its logs persist the run. Make the
+        // stop recoverable before either can happen.
+        if (!this.signal.aborted) {
+          r.status = 'failed';
+          this.finishRun();
+        }
+      }
       if (!this.signal.aborted && !this.rejected) await this.diagnostic();
       r.status = this.signal.aborted ? 'stopped' : this.rejected ? 'rejected' : 'failed';
+      this.verifyingBudget = false;
       this.log(
         'Engine',
         this.signal.aborted ? 'Run stopped.' : e.message,
         this.signal.aborted || this.rejected ? 'warn' : 'error',
       );
     } finally {
-      r.finished = now();
-      r.pause = false;
-      r.gate = null;
-      r.canRevise = false;
       if (this.engine.active === this) this.engine.active = null;
       this.engine.parked.delete(r.id);
-      this.update();
+      this.finishRun();
     }
   }
 
@@ -636,10 +763,26 @@ class Job {
       log('Skipped · ' + result.reason);
       return;
     }
-    const feedback = r.feedback.find((entry) => entry.to === n.id && entry.attempt === result.attempt);
+    // A budget stop consumes an attempt number, not the pending repair.
+    const feedback = r.feedback.find((entry) => entry.to === n.id && entry.attempt === result.attempt)
+      ?? (prior?.budgetStop && prior.feedback ? { ...prior.feedback, attempt: result.attempt } : undefined);
     if (feedback) result.feedback = feedback;
     log('Started' + (feedback ? ' · repair' : '') + (r.mode === 'preview' ? ' · simulation' : ''));
     try {
+      if (n.type === 'gate') checkUsage(r);
+      if (n.type === 'gate' || n.type === 'output') {
+        // A changed route must not silently skip the review that requested work.
+        for (const { returnToDeveloper: prior } of r.retries) {
+          if (!prior) continue;
+          const required = this.layers.slice(prior.step, r.step).flatMap((layer) => layer.nodes)
+            .filter((node) => node.id === prior.reviewId || node.type === 'gate');
+          for (const node of required) {
+            // Only gates on unselected routes may be skipped, never the requesting reviewer.
+            if (node.type === 'gate' && r.results[node.id]?.status === 'skipped') continue;
+            ensure(r.results[node.id]?.status === 'completed', 'Developer return requires a fresh ' + node.name + '.');
+          }
+        }
+      }
       if (n.type === 'output') this.requireDelivery();
       if (r.mode === 'preview') await delay(this.s.delay, undefined, { signal: this.signal });
       if (['condition', 'scenario'].includes(n.type)) {
@@ -757,10 +900,22 @@ class Job {
   async agent(n, result, log) {
     const r = this.r,
       agent = byId(r.agents, n.agentId);
-    const limit = r.factory.tokenBudget || 0;
-    const blocked = () =>
-      Object.assign(new Error('Token budget reached. No further Codex calls will start.'), { budget: true });
-    if (limit && (r.usagePartial || r.tokensUsed >= limit)) {
+    const limit = r.budgetLimit;
+    const { allowance, reserve } = this.allocations?.get(n.id) ?? {};
+    const blocked = () => {
+      // Persist before worker shutdown or failure logging. Only the settled
+      // layer can supply a checkpoint for this stop.
+      // Writers invalidate the digest before editing. A read-only layer must
+      // still match its original digest, even if several workers stop.
+      if (!r.budgetStop) this.stopCheckpoint = r.checkpoint;
+      result.budgetStop = r.budgetStop = true;
+      delete r.checkpoint;
+      this.update();
+      return Object.assign(new Error('Token budget reached. ' +
+        (reserve ? `Holding ${reserve} tokens for independent review. ` : '') +
+        'Increase the budget with a reason to resume.'), { budget: true, measuredStop: true });
+    };
+    if (limit && (r.budgetStop || r.usagePartial || allowance <= 0 || r.tokensUsed >= limit - reserve)) {
       result.budgetRejected = true;
       checkUsage(r);
       throw blocked();
@@ -799,13 +954,24 @@ class Job {
       .filter(Boolean)
       .join('\n\n');
     result.prompt = prompt;
+    if (limit) result.meterPending = true;
     this.update();
-    const recordUsage = (telemetry) => {
-      if (Number.isSafeInteger(telemetry?.commandsUsed))
-        result.commandsUsed = Math.max(result.commandsUsed, telemetry.commandsUsed);
-      result.usage = telemetry?.usage;
-      accountAttempt(r, result);
+    let counted = 0;
+    let interrupted;
+    const recordUsage = (raw) => {
+      const usage = cleanUsage(raw);
+      if (usage?.input_tokens == null || usage.output_tokens == null ||
+          usage.input_tokens < result.usage?.input_tokens || usage.output_tokens < result.usage?.output_tokens) {
+        result.usage ??= usage;
+        result.usagePartial = r.usagePartial = true;
+        return;
+      }
+      result.usage = usage;
+      const total = usage.input_tokens + usage.output_tokens;
+      r.tokensUsed = (r.tokensUsed ?? 0) + total - counted;
+      counted = total;
     };
+    const exhausted = () => counted >= allowance || r.tokensUsed >= limit - reserve;
     const job = {
       maxCommands: result.maxCommands,
       onCommand: (count) => {
@@ -822,30 +988,45 @@ class Job {
         if (!this.signal.aborted && result.status === 'running') log(message);
       },
     };
+    if (limit) job.onUsage = (usage) => {
+      recordUsage(usage);
+      if (!r.usagePartial && exhausted()) {
+        interrupted = blocked();
+        throw interrupted;
+      }
+      this.update();
+      checkUsage(r);
+    };
     let response;
     try {
       response = await this.s.runCodex(job);
     } catch (error) {
-      recordUsage(error);
+      if (Number.isSafeInteger(error.commandsUsed))
+        result.commandsUsed = Math.max(result.commandsUsed, error.commandsUsed);
+      if (error.usage || !interrupted) recordUsage(error.usage);
+      if (error.usagePartial) result.usagePartial = r.usagePartial = true;
+      delete result.meterPending;
+      checkUsage(r);
+      if (limit && exhausted()) throw interrupted || blocked();
       throw error;
     }
-    recordUsage(response);
+    delete result.meterPending;
+    recordUsage(response.usage);
     result.text = clip(response.text, 20000);
     checkUsage(r);
-    if (limit && r.tokensUsed > limit) throw blocked();
+    if (limit && (interrupted || counted > allowance || r.tokensUsed > limit - reserve)) throw interrupted || blocked();
     if (n.review) {
-      const verdict = response.text
-        .trim()
-        .split(/\r?\n/)
-        .at(-1)
-        .replace(/[*_\x60.]/g, '')
-        .trim();
+      const verdict = reviewVerdict(response.text);
+      if (verdict === 'PASS' || verdict === 'REVISE') result.verdict = verdict;
+      if (result.text !== response.text) result.textTruncated = true;
       if (verdict === 'REVISE')
         throw Object.assign(new Error('Review requested changes: ' + clip(response.text)), { repairable: true });
       ensure(verdict === 'PASS', 'No explicit PASS verdict. Review the agent output.');
     }
-    if (this.isWriter(n) && this.s.managedWorkspace)
-      r.checkpoint = digest(await this.s.createPatch(this.cwd, this.signal));
+    if (this.isWriter(n) && this.s.managedWorkspace) {
+      const checkpoint = digest(await this.s.createPatch(this.cwd, this.signal));
+      if (!r.budgetStop) r.checkpoint = checkpoint;
+    }
     return result.text;
   }
 
@@ -923,6 +1104,12 @@ class Job {
       repairs: r.repairs,
       tokensUsed: r.tokensUsed,
       usagePartial: r.usagePartial,
+      budgetLimit: r.budgetLimit,
+      budgetChanges: r.budgetChanges,
+      tokensRemaining: r.tokensRemaining,
+      tokensOvershoot: r.tokensOvershoot,
+      reviewReserve: r.factory.reviewReserve ?? 0,
+      metering: r.budgetLimit ? 'Interrupts at model response boundaries, not a hard billing cap.' : undefined,
       retries: r.retries,
       patchId: result.patchId,
       steps: r.factory.layers.slice(0, r.step).flatMap((l) =>

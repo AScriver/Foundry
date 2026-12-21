@@ -176,6 +176,20 @@ test('cache coverage is independent of valid input and output totals', () => {
   }
 });
 
+test('partial snapshots survive invalidation, prior attempts and older run-level flags', () => {
+  const prior = step(0, 1, 'interrupted', { usage, meterPending: true });
+  const pending = run({ status: 'failed', results: {}, invalidated: { work: prior } });
+  const retried = run({ results: { work: step(2, 4, 'completed', { usage, previous: prior }) } });
+  const legacy = run({ status: 'failed', usagePartial: true, results: { work: step(0, 1, 'failed', { usage }) } });
+  for (const summary of [pending, retried, legacy]) {
+    assert.equal(summary.partial, true);
+    const [row] = analyzeRuns([summary]).agentUsage;
+    assert.equal(row.partial, true);
+    assert.equal(row.usagePartial, true);
+    assert.equal(row.tokens, summary === retried ? 48 : 24);
+  }
+});
+
 test('unknown usage stays distinct from measured zero and partial rows link to measured runs', () => {
   const missing = run({ id: 'unknown', finished: at(40), results: { work: step(0, 1) } });
   const zero = run({

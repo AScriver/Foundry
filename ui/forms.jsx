@@ -406,7 +406,12 @@ export function FactoryForm({ config, factory, close, save, create }) {
             ))}
           </select>
         </Field>
-        <Field label="Token budget per run" hint="0 = unlimited. Checked between steps, not mid-request.">
+        <Field label="Review reserve" hint="Tokens held for pending independent review.">
+          <input required type="number" min={0} max={Math.max(0, (draft.tokenBudget || 0) - 1)}
+            value={draft.reviewReserve ?? 0}
+            onChange={(e) => setDraft({ ...draft, reviewReserve: e.target.value === '' ? '' : Number(e.target.value) })} />
+        </Field>
+        <Field label="Token budget per run" hint="0 = unlimited. Interrupts at model response boundaries, not a hard billing cap.">
           <input
             required
             type="number"
@@ -1546,7 +1551,8 @@ export function RunForm({
             Live runs use a fresh {factory.source ? 'copy of the selected commit' : 'example workspace'}.
             {hasAgents ? ' Codex uses your local sign-in and may consume account usage.' : ''}
             {factory.tokenBudget > 0
-              ? ' Token budget: ' + factory.tokenBudget.toLocaleString() + ' (checked between steps).'
+              ? ' Token budget: ' + factory.tokenBudget.toLocaleString() + ' · Review reserve: ' +
+                (factory.reviewReserve || 0) + '. Interrupts at model response boundaries, not a hard billing cap.'
               : ''}{' '}
             Use trusted projects and instructions only. Tests run locally, not in a VM. Nothing is pushed or
             deployed.
