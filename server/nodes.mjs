@@ -1,0 +1,106 @@
+import { changedPaths } from './workspace.mjs';
+import { lstat, open, realpath } from 'node:fs/promises';
+import { isAbsolute, join, relative } from 'node:path';
+import { operations, targets, validateUtility } from '../shared/blueprint.mjs';
+
+const maxTextBytes = 1024 * 1024;
+const textRule = (rule) => ['includes', 'excludes'].includes(rule.operator);
+const normalize = (s) => s.replaceAll('\r\n', '\n');
+function compare(text, rule) {
+  const found = normalize(text).includes(normalize(rule.value));
+  return rule.operator === 'includes' ? found : !found;
+}
+
+// These rules inspect only regular files. A missing file fails both substring
+// tests; "absent" is explicit and never masks permissions, links or read errors.
+async function inspect(cwd, rule, signal) {
+  const root = await realpath(cwd);
+  let path = root;
+  const parts = rule.path.split(/[\\/]/);
+  for (const [index, part] of parts.entries()) {
+    signal?.throwIfAborted();
+    path = join(path, part);
+    const info = await lstat(path).catch((error) => {
+      if (error.code === 'ENOENT') return null;
+      throw error;
+    });
+    if (!info) return rule.operator === 'absent';
+    if (
+      info.isSymbolicLink() ||
+      (index < parts.length - 1 ? !info.isDirectory() : !info.isFile() || info.nlink !== 1)
+    )
+      throw new Error('Expected a regular workspace file without links: ' + rule.path);
+    const actual = relative(root, await realpath(path));
+    if (isAbsolute(actual) || /^(?:\.\.|\.git)(?:[\\/]|$)/i.test(actual))
+      throw new Error('Unsafe workspace path: ' + rule.path);
+  }
+  if (!textRule(rule)) return rule.operator === 'exists';
+  const file = await open(path, 'r');
+  try {
+    const info = await file.stat();
+    if (!info.isFile() || info.nlink !== 1 || info.size > maxTextBytes)
+      throw new Error('Choose a regular UTF-8 file no larger than 1 MiB: ' + rule.path);
+    const buffer = Buffer.alloc(info.size);
+    let offset = 0;
+    while (offset < info.size) {
+      signal?.throwIfAborted();
+      const { bytesRead } = await file.read(buffer, offset, info.size - offset, offset);
+      if (!bytesRead) throw new Error('File changed during verification: ' + rule.path);
+      offset += bytesRead;
+    }
+    const text = new TextDecoder('utf-8', { fatal: true }).decode(buffer);
+    if (text.includes('\0')) throw new Error('Choose a UTF-8 text file: ' + rule.path);
+    return compare(text, rule);
+  } finally {
+    await file.close();
+  }
+}
+
+export async function runUtility({ node, cwd, brief = '', criteria = '', inputs = [], signal, preview = false }) {
+  signal?.throwIfAborted();
+  validateUtility(node);
+  if (node.type === 'condition') {
+    if (preview && ['file', 'inputs', 'docs'].includes(node.target)) {
+      const branch = node.previewBranch ?? 'yes';
+      return { branch, text: 'Preview only. Simulated ' + targets[node.target] + ' → ' + branch + '.' };
+    }
+    if (node.target === 'docs') {
+      const paths = await changedPaths(cwd, signal);
+      const docsOnly = paths.length > 0 && paths.every((name) => /\.(md|markdown|rst|adoc)$/i.test(name));
+      return {
+        branch: docsOnly ? 'yes' : 'no',
+        text:
+          (docsOnly ? 'Documentation only' : 'Full verification') +
+          ' · ' +
+          paths.length +
+          ' changed paths\n' +
+          paths.slice(0, 50).join('\n').slice(0, 3000),
+      };
+    }
+    const text = { brief, criteria, inputs: inputs.map((item) => item.text || '').join('\n') }[node.target];
+    const match = node.target === 'file' ? await inspect(cwd, node, signal) : compare(text, node);
+    signal?.throwIfAborted();
+    const branch = match ? 'yes' : 'no';
+    const label = node.target === 'file' ? node.path : targets[node.target];
+    return {
+      branch,
+      text: (preview ? 'Preview only. ' : '') + label + ' · ' + operations[node.operator] + ' → ' + branch + '.',
+    };
+  }
+
+  if (preview) return { text: 'Preview only. Would evaluate ' + node.assertions.length + ' file assertion(s).' };
+  const lines = [];
+  let failures = 0;
+  for (const [i, rule] of node.assertions.entries()) {
+    const passed = await inspect(cwd, rule, signal);
+    signal?.throwIfAborted();
+    if (!passed) failures++;
+    lines.push(i + 1 + '. ' + (passed ? 'PASS' : 'FAIL') + ' · ' + rule.path + ' · ' + operations[rule.operator]);
+  }
+  const text = lines.join('\n');
+  if (failures)
+    throw Object.assign(new Error(failures + ' acceptance assertion(s) failed.\n' + text), {
+      repairable: true,
+    });
+  return { text };
+}

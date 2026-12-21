@@ -1,0 +1,109 @@
+.preflight {
+  border: 1px solid #383b45;
+  background: #16171c;
+  color: #afb4c2;
+  border-radius: 10px;
+  padding: 13px 14px;
+  font-size: 12px;
+  line-height: 1.52;
+  overflow-wrap: anywhere;
+}
+.preflight strong {
+  color: var(--light);
+  font-weight: 600;
+  font-size: 13px;
+}
+.preflight button {
+  font-size: 12px;
+  padding: 0 10px;
+  gap: 6px;
+  height: 32px;
+}
+.pf-header,
+.pf-status,
+.pf-tools {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.pf-header {
+  justify-content: space-between;
+}
+.pf-header > div {
+  flex: 1 1 185px;
+}
+.pf-report,
+.pf-baseline,
+.pf-proposal {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 7px;
+  min-width: 0;
+  width: 100%;
+}
+.pf-report,
+.pf-baseline {
+  border-top: 1px solid #30323c;
+  margin-top: 10px;
+  padding-top: 10px;
+}
+.pf-report > * {
+  max-width: 100%;
+}
+.pf-status {
+  width: 100%;
+}
+.pf-status strong {
+  color: inherit;
+}
+.pf-status span {
+  color: #c3c7d2;
+}
+.preflight code,
+.preflight pre {
+  display: block;
+  color: #c3c7d2;
+  font: 11px/1.6 var(--mono);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.pf-status code {
+  margin-left: auto;
+}
+.pf-proposal {
+  padding: 11px;
+  border-radius: 8px;
+  background: #26242a;
+  color: #cdd1dc;
+}
+.pf-proposal button {
+  color: #ffab82;
+}
+.preflight .pf-good {
+  color: var(--good);
+}
+.preflight .pf-error {
+  color: var(--red);
+}
+.pf-warning {
+  color: #e3ba85;
+}
+.preflight summary {
+  cursor: pointer;
+}
+.preflight details[open] > * + * {
+  margin-top: 8px;
+}
+.pf-tools code,
+.preflight pre {
+  border-radius: 5px;
+  background: #24262d;
+  padding: 4px 7px;
+}
+.preflight pre {
+  max-height: 160px;
+  overflow: auto;
+  margin: 5px 0;
+}

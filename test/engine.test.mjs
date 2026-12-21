@@ -1,0 +1,1065 @@
+import assert from 'node:assert/strict';
+import { existsSync } from 'node:fs';
+import { cp, mkdtemp, realpath, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import test from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
+import { FactoryEngine } from '../server/engine.mjs';
+import { defaultConfig } from '../shared/blueprint.mjs';
+
+// Exercise the real scheduler, events, configuration and disk persistence, but
+// never invoke Codex, git, a project script, or the production data directory.
+async function fixture(t, overrides = {}) {
+  const base = await realpath(tmpdir());
+  const root = await mkdtemp(join(base, 'foundry-engine-'));
+  const services = {
+    delay: 1,
+    prepareWorkspace: async (dir) => ({ cwd: join(dir, 'mock'), revision: 'fixture-sha' }),
+    runCodex: async () => ({ text: 'PASS' }),
+    runCheck: async (_, name) => name + ' OK',
+    createPatch: async () => 'example patch',
+    ...overrides,
+  };
+  const state = join(root, 'data');
+  const reopen = () => new FactoryEngine(state, services);
+  const engine = reopen();
+  t.after(async () => {
+    const jobs = [...engine.parked.values(), engine.active].filter(Boolean);
+    for (const job of jobs) engine.action(job.r.id, 'stop');
+    await Promise.all(jobs.map((job) => job.done));
+    assert.equal(dirname(root), base);
+    assert.equal(await realpath(root), root);
+    await rm(root, { recursive: true, force: true, maxRetries: 3 });
+  });
+  const request = {
+    revision: engine.config.revision,
+    factoryId: engine.config.factories[0].id,
+    brief: 'Fixture task',
+    criteria: 'Fixture acceptance',
+    mode: 'live',
+  };
+  async function restartCopy() {
+    const restart = join(root, 'restored');
+    await cp(state, restart, { recursive: true });
+    return new FactoryEngine(restart, services);
+  }
+  return { engine, request, reopen, restartCopy };
+}
+
+async function until(run, status) {
+  const end = Date.now() + 3000;
+  while (run.status !== status && !run.finished && Date.now() < end) await delay(2);
+  assert.equal(run.status, status, 'Unexpected state: ' + JSON.stringify(run.events.slice(-3)));
+}
+
+function projectRequest(engine, request, source = join(tmpdir(), 'other-project')) {
+  const { factories, agents, revision } = structuredClone(engine.config);
+  const factory = factories[0];
+  factory.source = source;
+  for (const node of factory.layers.flatMap((layer) => layer.nodes)) {
+    if (node.checks) node.checks = node.checks.filter((name) => name !== 'scenario');
+  }
+  return { ...request, snapshot: { factory, agents, revision } };
+}
+
+test('parking holds project identity across factories, path aliases and retries but releases the executor', async (t) => {
+  const { engine, request } = await fixture(t);
+  const other = projectRequest(engine, request);
+  assert.throws(() => engine.park(), /pending approval/);
+  const prior = engine.start(other);
+  assert.throws(() => engine.park(), /pending approval/);
+  await until(prior, 'waiting');
+  engine.action(prior.id, 'reject', prior.gate, '', 1);
+  await until(prior, 'rejected');
+  const a = engine.start(other);
+  await until(a, 'waiting');
+  const job = engine.active;
+  assert.equal(engine.park(), a);
+  assert.equal(engine.active, null);
+  assert.equal(engine.get(a.id), a);
+  assert.equal(engine.parked.get(a.id), job);
+  const alias = projectRequest(engine, request, a.factory.source + '/child/../');
+  alias.snapshot.factory.id = alias.factoryId = 'alternate';
+  if (process.platform === 'win32') alias.snapshot.factory.source = alias.snapshot.factory.source.toUpperCase();
+  assert.equal(engine.canStart(alias.snapshot.factory), false);
+  assert.throws(() => engine.start({ ...alias, mode: 'preview' }), /project/);
+  assert.throws(() => engine.retry(prior.id), /project/);
+  assert.equal(engine.get(prior.id).retryCount, 0);
+  assert.equal(engine.canStart(engine.config.factories[0]), true);
+  engine.action(a.id, 'stop');
+  await job.done;
+  assert.equal(engine.parked.size, 0);
+  assert.equal(engine.canStart(alias.snapshot.factory), true);
+});
+
+test('an approval cannot preempt executing work; stopping a parked gate leaves the executor intact', async (t) => {
+  const { engine, request } = await fixture(t);
+  const a = engine.start(request);
+  await until(a, 'waiting');
+  const gate = engine.active;
+  engine.park();
+  assert.equal(engine.canStart({ id: 'another-bundled', source: '' }), false);
+  const b = engine.start({ ...projectRequest(engine, request), mode: 'preview' });
+  const worker = engine.active;
+  assert.equal(engine.canStart({ source: 'third' }), false);
+  assert.throws(() => engine.start(request), /running/);
+  assert.throws(() => engine.action(a.id, 'approve', a.gate, '', 1), /wait until/i);
+  assert.throws(() => engine.action(a.id, 'resume'), /parked run/);
+  assert.equal(a.decisions.length, 0);
+  engine.action(a.id, 'stop');
+  await gate.done;
+  assert.equal(engine.active, worker);
+  assert.equal(worker.signal.aborted, false);
+  assert.equal(engine.parked.size, 0);
+  assert.equal(a.status, 'stopped');
+  assert.equal(a.results.handoff, undefined);
+  assert.deepEqual(
+    engine.history.map((entry) => [entry.id, entry.status]),
+    [
+      [b.id, 'running'],
+      [a.id, 'stopped'],
+    ],
+  );
+  await until(b, 'waiting');
+  engine.action(b.id, 'approve', b.gate, '', 1);
+  await until(b, 'completed');
+  assert.equal(engine.get(a.id).status, 'stopped');
+});
+
+test('only a valid decision swaps waiting jobs; completion preserves other approvals and history order', async (t) => {
+  const { engine, request, restartCopy } = await fixture(t);
+  const a = engine.start(request);
+  await until(a, 'waiting');
+  engine.action(a.id, 'revise', a.gate, 'Add coverage.', 1);
+  await until(a, 'waiting');
+  engine.park();
+  const b = engine.start(projectRequest(engine, request));
+  await until(b, 'waiting');
+  const restarted = await restartCopy();
+  assert.equal(restarted.parked.size, 0);
+  assert.equal(restarted.active, null);
+  for (const { id, gate } of [a, b]) {
+    assert.equal(restarted.get(id).status, 'interrupted');
+    assert.throws(() => restarted.action(id, 'approve', gate, '', 2), /no longer active/);
+  }
+  assert.throws(() => engine.action(a.id, 'reject', 'other-gate', '', 2), /not pending/);
+  assert.throws(() => engine.action(a.id, 'approve', a.gate, '', 1), /stale/);
+  assert.throws(() => engine.action(a.id, 'revise', a.gate, '   ', 2), /comment/);
+  assert.equal(engine.active.r, b);
+  assert.equal(engine.parked.get(a.id).r, a);
+  engine.action(a.id, 'approve', a.gate, 'Reviewed.', 2);
+  assert.equal(engine.active.r, a);
+  assert.equal(engine.parked.get(b.id).r, b);
+  assert.equal(b.decisions.length, 0);
+  await until(a, 'completed');
+  assert.equal(engine.active, null);
+  assert.equal(engine.get(b.id), b);
+  assert.deepEqual(
+    engine.history.map((entry) => [entry.id, entry.status]),
+    [
+      [b.id, 'waiting'],
+      [a.id, 'completed'],
+    ],
+  );
+  engine.action(b.id, 'reject', b.gate, '', 1);
+  await until(b, 'rejected');
+  assert.equal(engine.parked.size, 0);
+  assert.equal(engine.get(a.id).approval.attempt, 2);
+  assert.deepEqual(
+    engine.history.map((entry) => entry.status),
+    ['rejected', 'completed'],
+  );
+});
+
+test('multiple parked approvals retain independent project locks and history after out-of-order stops', async (t) => {
+  const { engine, request, reopen } = await fixture(t);
+  const jobs = [];
+  for (const source of ['first', 'second', 'third']) {
+    const run = engine.start(projectRequest(engine, request, join(tmpdir(), source)));
+    await until(run, 'waiting');
+    jobs.push(engine.active);
+    engine.park();
+  }
+  assert.equal(engine.parked.size, 3);
+  for (const job of jobs) assert.equal(engine.canStart(job.r.factory), false);
+  const [a, b, c] = jobs;
+  engine.action(b.r.id, 'stop');
+  await b.done;
+  assert.equal(engine.canStart(b.r.factory), true);
+  assert.equal(engine.canStart(c.r.factory), false);
+  engine.action(a.r.id, 'approve', a.r.gate, '', 1);
+  await a.done;
+  assert.equal(engine.get(c.r.id), c.r);
+  engine.action(c.r.id, 'stop');
+  await c.done;
+  assert.equal(engine.parked.size, 0);
+  const expected = [
+    [c.r.id, 'stopped'],
+    [b.r.id, 'stopped'],
+    [a.r.id, 'completed'],
+  ];
+  for (const instance of [engine, reopen()]) {
+    assert.deepEqual(
+      instance.history.map((entry) => [entry.id, entry.status]),
+      expected,
+    );
+  }
+});
+
+test('resuming a pause requested during patch creation cannot grant gate approval', async (t) => {
+  const started = Promise.withResolvers();
+  const patch = Promise.withResolvers();
+  const { engine, request } = await fixture(t, {
+    createPatch: () => {
+      started.resolve();
+      return patch.promise;
+    },
+  });
+  const run = engine.start(request);
+  await started.promise;
+  engine.action(run.id, 'pause');
+  patch.resolve('unreviewed patch');
+  await until(run, 'waiting');
+  // The engine may reject "resume" or clear a pending pause. It must never
+  // substitute "resume" for an explicit decision on the pending approval.
+  try {
+    engine.action(run.id, 'resume');
+  } catch (err) {
+    assert.match(err.message, /not available|approval|waiting/i);
+  }
+  await delay(0);
+  assert.equal(run.status, 'waiting');
+  assert.equal(run.results.handoff, undefined);
+  engine.action(run.id, 'reject', run.gate);
+  await until(run, 'rejected');
+});
+
+// The real scheduler with simulated workers; simple branch conditions use
+// the production utility implementation. No Codex inference is performed.
+function forkFactory(engine, configure = () => {}) {
+  const next = structuredClone(engine.config);
+  const f = next.factories[0];
+  const planner = f.layers[1].nodes[0];
+  const condition = {
+    id: 'decide',
+    name: 'Classify',
+    type: 'condition',
+    target: 'brief',
+    operator: 'includes',
+    value: 'code',
+  };
+  const code = { ...planner, id: 'codePath', name: 'Feature branch', outputName: 'Code plan' };
+  const docs = { ...planner, id: 'docsPath', name: 'Documentation branch', outputName: 'Docs plan' };
+  const merge = { ...planner, id: 'merge', name: 'Summarize', join: 'any' };
+  f.layers = [
+    f.layers[0],
+    { id: 'router', name: 'Route', nodes: [condition] },
+    { id: 'paths', name: 'Alternatives', nodes: [code, docs] },
+    { id: 'summary', name: 'Summary', nodes: [merge] },
+    f.layers.at(-1),
+  ];
+  f.edges = [
+    { from: 'brief', to: 'decide', when: 'success' },
+    { from: 'decide', to: 'codePath', when: 'yes', label: 'Code' },
+    { from: 'decide', to: 'docsPath', when: 'no' },
+    { from: 'codePath', to: 'merge', when: 'success' },
+    { from: 'docsPath', to: 'merge', when: 'success' },
+    { from: 'merge', to: 'handoff', when: 'success' },
+  ];
+  configure(f, merge);
+  return next;
+}
+
+test('branch routes skip untaken work and pass only selected ancestors with output provenance', async (t) => {
+  const calls = [];
+  const { engine, request } = await fixture(t, {
+    runCodex: async ({ prompt, onEvent }) => {
+      calls.push(prompt);
+      onEvent('Inspecting fixture');
+      return { text: 'A typed handoff.' };
+    },
+  });
+  const config = forkFactory(engine, (f, merge) => {
+    f.lessons = ['Check boundary behavior.'];
+    merge.contextIds = ['docsPath', 'codePath'];
+  });
+  const { revision } = engine.save(config);
+  const run = engine.start({ ...request, revision, brief: 'Read the docs' });
+  await until(run, 'completed');
+  assert.equal(calls.length, 2);
+  assert.equal(run.results.decide.branch, 'no');
+  assert.equal(run.results.codePath.status, 'skipped');
+  assert.equal(run.results.docsPath.matchedEdges[0].when, 'no');
+  assert.deepEqual(
+    run.results.merge.inputs.map((v) => v.id),
+    ['docsPath'],
+  );
+  assert.equal(run.results.merge.inputs[0].attempt, 1);
+  assert.equal(run.results.merge.prompt, calls[1]);
+  assert.match(calls[1], /Docs plan: A typed handoff/);
+  assert.doesNotMatch(calls[1], /Code plan:/);
+  assert.match(calls[0], /Check boundary behavior/);
+  assert.ok(run.results.merge.trace.some((entry) => entry.message === 'Inspecting fixture'));
+  const preview = engine.start({ ...request, mode: 'preview', revision, brief: 'Update code' });
+  await until(preview, 'completed');
+  assert.equal(preview.results.decide.branch, 'yes');
+  assert.equal(preview.results.codePath.status, 'completed');
+  assert.equal(preview.results.docsPath.status, 'skipped');
+  assert.equal(calls.length, 2);
+});
+
+test('all-join cannot deliver from a missing path and always does not resurrect a skipped branch', async (t) => {
+  const { engine, request } = await fixture(t);
+  const config = forkFactory(engine, (f, merge) => {
+    merge.join = 'all';
+    f.edges.at(-1).when = 'always';
+  });
+  const { revision } = engine.save(config);
+  const run = engine.start({ ...request, revision });
+  await until(run, 'failed');
+  assert.equal(run.results.merge.status, 'skipped');
+  assert.equal(run.results.handoff.status, 'skipped');
+  assert.deepEqual(run.files, []);
+});
+
+test('an invalid graph blocks dispatch before any workspace or worker is created', async (t) => {
+  const { engine, request } = await fixture(t);
+  for (const mutate of [
+    (f) => f.edges.push({ from: 'merge', to: 'codePath', when: 'success' }),
+    (f) => f.edges.splice(2, 1),
+    (f) => f.edges.pop(),
+    (f) => (f.edges[0].when = 'no'),
+    (f) => (f.edges[2].to = 'codePath'),
+  ]) {
+    const cfg = forkFactory(engine, mutate);
+    const { revision } = engine.save(cfg);
+    assert.throws(() => engine.start({ ...request, revision }), /forward|unreachable|no path|condition/);
+  }
+  assert.equal(engine.history.length, 0);
+});
+
+test('queued snapshots bind a pinned source and frozen roles even after a draft change', async (t) => {
+  let pin;
+  const { engine, request } = await fixture(t, {
+    prepareWorkspace: async (dir, source, signal, ref, revision) => {
+      pin = { ref, revision };
+      return { cwd: join(dir, 'mock'), revision };
+    },
+  });
+  const snapshot = structuredClone({
+    factory: engine.config.factories[0],
+    agents: engine.config.agents,
+    revision: request.revision,
+  });
+  snapshot.factory.ref = 'release/1';
+  const draft = structuredClone(engine.config);
+  draft.agents[0].prompt = 'New prompt';
+  engine.save(draft);
+  const run = engine.start({ ...request, snapshot, queuedId: 'queued-item', sourceRevision: 'checkout-1' });
+  await until(run, 'waiting');
+  assert.equal(run.queuedId, 'queued-item');
+  assert.equal(run.sourceRevision, 'checkout-1');
+  assert.deepEqual(pin, { ref: 'release/1', revision: 'checkout-1' });
+  assert.doesNotMatch(run.results.planJob.prompt, /New prompt/);
+  engine.action(run.id, 'approve', run.gate);
+  await until(run, 'completed');
+});
+
+test('failed project preflight prevents model calls; setup failures never request a code repair', async (t) => {
+  let agents = 0;
+  let ready = false;
+  const { engine, request } = await fixture(t, {
+    preflightWorkspace: async () => ({
+      ok: ready,
+      errors: ready ? [] : ['Missing interpreter'],
+      warnings: ['Needs dependencies'],
+    }),
+    runCodex: async () => {
+      agents++;
+      return { text: 'PASS' };
+    },
+    runCheck: async () => {
+      throw Object.assign(new Error('Environment unavailable'), { repairable: false });
+    },
+  });
+  const r = engine.start(request);
+  await until(r, 'failed');
+  assert.equal(agents, 0);
+  assert.match(r.results.brief.error, /Missing interpreter/);
+  ready = true;
+  const resumed = engine.retry(r.id);
+  await until(resumed, 'failed');
+  assert.equal(resumed.results.brief.attempt, 2);
+  assert.equal(resumed.results.tests.repairable, false);
+  assert.equal(resumed.repairs, 0);
+  assert.equal(agents, 3);
+});
+
+test('explicit repair target replays intervening stages, carries a bounded attempt history, and fails closed', async (t) => {
+  const { engine, request } = await fixture(t, {
+    runCheck: async () => {
+      throw new Error('Function contract violated');
+    },
+  });
+  const config = structuredClone(engine.config),
+    f = config.factories[0];
+  f.maxRepairs = 2;
+  const after = structuredClone(f.layers[1]);
+  after.id = 'between';
+  after.nodes[0].id = 'handover';
+  f.layers.splice(3, 0, after);
+  f.layers[4].nodes[0].repairTo = 'code';
+  const { revision } = engine.save(config);
+  const run = engine.start({ ...request, revision });
+  await until(run, 'failed');
+  assert.equal(run.results.planJob.attempt, 1);
+  assert.equal(run.results.code.attempt, 3);
+  assert.equal(run.results.handover.attempt, 3);
+  assert.equal(run.results.tests.attempt, 3);
+  assert.equal(run.feedback.length, 2);
+  assert.equal(run.results.tests.previous.previous.status, 'failed');
+  assert.match(run.results.code.prompt, /Function contract violated/);
+  assert.equal(run.results.handoff, undefined);
+});
+
+test('two targeted writers receive independent feedback in a single recovery wave', async (t) => {
+  let checks = 0,
+    reviews = 0;
+  const { engine, request } = await fixture(t, {
+    runCodex: async ({ prompt }) => {
+      if (prompt.includes('final standalone line') && !reviews++) return { text: 'Review detail.\nREVISE' };
+      return { text: 'PASS' };
+    },
+    runCheck: async () => {
+      if (!checks++) throw new Error('Patch detail.');
+      return 'OK';
+    },
+  });
+  const cfg = structuredClone(engine.config),
+    f = cfg.factories[0];
+  const extra = structuredClone(f.layers[2]);
+  extra.id = 'additional';
+  extra.nodes[0].id = 'otherCode';
+  f.layers.splice(3, 0, extra);
+  f.layers[4].nodes[0].repairTo = 'code';
+  f.layers[4].nodes[1].repairTo = 'otherCode';
+  const { revision } = engine.save(cfg);
+  const r = engine.start({ ...request, revision });
+  await until(r, 'waiting');
+  assert.equal(r.repairs, 1);
+  assert.equal(r.feedback.length, 2);
+  assert.match(r.results.code.prompt, /Patch detail/);
+  assert.doesNotMatch(r.results.code.prompt, /Review detail/);
+  assert.match(r.results.otherCode.prompt, /Review detail/);
+  assert.doesNotMatch(r.results.otherCode.prompt, /Patch detail/);
+  engine.action(r.id, 'approve', r.gate);
+  await until(r, 'completed');
+});
+
+test('operator revisions replay verification and cannot be approved by a stale tab', async (t) => {
+  const { engine, request } = await fixture(t);
+  const r = engine.start(request);
+  await until(r, 'waiting');
+  assert.equal(r.canRevise, true);
+  assert.throws(() => engine.action(r.id, 'revise', r.gate, '   ', 1), /comment/);
+  engine.action(r.id, 'revise', r.gate, 'Please include a regression test.', 1);
+  await until(r, 'waiting');
+  assert.equal(r.canRevise, false);
+  assert.equal(r.results.signoff.attempt, 2);
+  assert.equal(r.results.signoff.previous.status, 'revised');
+  assert.equal(r.results.tests.attempt, 2);
+  assert.match(r.results.code.prompt, /regression test/);
+  assert.throws(() => engine.action(r.id, 'approve', r.gate, '', 1), /stale/);
+  assert.throws(() => engine.action(r.id, 'reject', r.gate), /stale/);
+  assert.throws(() => engine.action(r.id, 'revise', r.gate, 'Another revision', 2), /repairs/);
+  engine.action(r.id, 'approve', r.gate, 'Verified.', 2);
+  await until(r, 'completed');
+  assert.deepEqual(
+    r.decisions.map((d) => d.action),
+    ['revise', 'approve'],
+  );
+  assert.equal(r.approval.attempt, 2);
+  assert.ok(r.decisions.every((d) => d.waitMs >= 0));
+  assert.equal(r.results.handoff.patchId, r.approval.patchId);
+});
+
+test('rejected and interrupted jobs resume at a reapproval gate on the original workspace', async (t) => {
+  let calls = 0;
+  const { engine, request, restartCopy } = await fixture(t, {
+    runCodex: async () => {
+      calls++;
+      return { text: 'PASS' };
+    },
+  });
+  const r = engine.start(request);
+  await until(r, 'waiting');
+  const restarted = await restartCopy();
+  engine.action(r.id, 'reject', r.gate, 'Needs operator review.', 1);
+  await until(r, 'rejected');
+  for (const instance of [engine, restarted]) {
+    const draft = structuredClone(instance.config);
+    draft.factories[0].name = 'Another iteration';
+    instance.save(draft);
+    const retry = instance.retry(r.id);
+    await until(retry, 'waiting');
+    assert.equal(retry.factory.name, 'Feature delivery');
+    assert.equal(retry.workspace, r.workspace);
+    assert.equal(retry.retryCount, 1);
+    assert.equal(retry.results.signoff.attempt, 2);
+    assert.equal(calls, 3);
+    assert.throws(() => instance.action(r.id, 'approve', retry.gate, '', 1), /stale/);
+    instance.action(r.id, 'approve', retry.gate, '', 2);
+    await until(retry, 'completed');
+    assert.equal(instance.history.length, 1);
+    assert.throws(() => instance.retry(r.id), /failed|rejected|interrupted/);
+  }
+});
+
+test('failure or always routes may run diagnostics but cannot turn a failed check into delivery', async (t) => {
+  const { engine, request } = await fixture(t, {
+    runCheck: async () => {
+      throw new Error('Unverified change');
+    },
+  });
+  for (const when of ['failure', 'always']) {
+    const cfg = structuredClone(engine.config),
+      f = cfg.factories[0];
+    f.repair = false;
+    const [input, plan, build, verify, , output] = f.layers;
+    verify.nodes = [verify.nodes[0]];
+    f.layers = [input, build, verify, plan, output];
+    f.edges = [
+      { from: 'brief', to: 'code', when: 'success' },
+      { from: 'code', to: 'tests', when: 'success' },
+      { from: 'tests', to: 'planJob', when },
+      { from: 'planJob', to: 'handoff', when: 'success' },
+    ];
+    const { revision } = engine.save(cfg);
+    const run = engine.start({ ...request, revision });
+    await until(run, 'failed');
+    assert.equal(run.results.planJob.status, 'completed');
+    assert.match(run.results.planJob.prompt, /Unverified change/);
+    assert.match(run.results.handoff.error, /Delivery blocked/);
+    assert.deepEqual(
+      run.files.map((f) => f.name),
+      ['diagnostic.patch'],
+    );
+    assert.throws(() => engine.artifact(run.id, 'report'));
+    if (when === 'failure')
+      engine.save({ ...cfg, revision, factories: [structuredClone(defaultConfig().factories[0])] });
+  }
+});
+
+test('mandatory approval checks the actual path after a writer, not only a gate in the graph', async (t) => {
+  const { engine, request } = await fixture(t);
+  const config = structuredClone(engine.config),
+    f = config.factories[0];
+  f.requireApproval = true;
+  const gate = f.layers.splice(-2, 1)[0];
+  f.layers.splice(2, 0, gate);
+  const { revision } = engine.save(config);
+  const run = engine.start({ ...request, revision });
+  await until(run, 'waiting');
+  engine.action(run.id, 'approve', run.gate);
+  await until(run, 'failed');
+  assert.match(run.results.handoff.error, /Approval is required/);
+  assert.throws(() => engine.artifact(run.id, 'report'));
+});
+
+test('token cap counts reported input and output once, including repair and retry attempts', async (t) => {
+  let calls = 0;
+  const { engine, request } = await fixture(t, {
+    runCodex: async () => {
+      calls++;
+      return { text: 'PASS', usage: { input_tokens: 7, cached_input_tokens: 5, output_tokens: 3 } };
+    },
+  });
+  const cfg = structuredClone(engine.config);
+  cfg.factories[0].tokenBudget = 10;
+  const { revision } = engine.save(cfg);
+  const run = engine.start({ ...request, revision });
+  await until(run, 'failed');
+  assert.equal(calls, 1);
+  assert.equal(run.tokensUsed, 10);
+  assert.match(run.results.code.error, /Token budget/);
+  const retry = engine.retry(run.id);
+  await until(retry, 'failed');
+  assert.equal(calls, 1);
+  assert.equal(retry.tokensUsed, 10);
+  assert.equal(retry.results.code.attempt, 2);
+});
+
+test('a pending pause takes effect before starting a repair writer', async (t) => {
+  const started = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  let writes = 0;
+  const { engine, request } = await fixture(t, {
+    runCodex: async ({ access }) => {
+      if (access === 'workspace-write') writes++;
+      return { text: 'PASS' };
+    },
+    runCheck: async () => {
+      started.resolve();
+      await release.promise;
+      throw new Error('Broken behavior');
+    },
+  });
+  const run = engine.start(request);
+  await started.promise;
+  engine.action(run.id, 'pause');
+  release.resolve();
+  await until(run, 'paused');
+  assert.equal(writes, 1);
+  engine.action(run.id, 'stop');
+  await until(run, 'stopped');
+  assert.equal(writes, 1);
+});
+
+test('preview traverses the real gate without touching any external service or artifact', async (t) => {
+  const calls = [];
+  const unexpected = async () => {
+    calls.push('unexpected');
+    throw new Error('Preview used service');
+  };
+  const { engine, request, reopen } = await fixture(t, {
+    prepareWorkspace: unexpected,
+    createPatch: unexpected,
+    runCodex: unexpected,
+    runCheck: unexpected,
+  });
+  const run = engine.start({ ...request, mode: 'preview' });
+  await until(run, 'waiting');
+  assert.equal(run.gate, 'signoff');
+  assert.equal(run.results.handoff, undefined);
+  engine.action(run.id, 'approve', run.gate);
+  await until(run, 'completed');
+  const reloaded = reopen().get(run.id);
+  assert.equal(reloaded.mode, 'preview');
+  assert.equal(reloaded.results.handoff.status, 'completed');
+  assert.deepEqual(reloaded.files, []);
+  assert.deepEqual(calls, []);
+});
+
+test('parallel verification waits for both branches; a frozen snapshot records accepted evidence', async (t) => {
+  const checking = Promise.withResolvers();
+  const reviewed = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const calls = [];
+  const { engine, request, reopen } = await fixture(t, {
+    runCheck: async (_, name) => {
+      checking.resolve();
+      await release.promise;
+      return name + ' passed';
+    },
+    runCodex: async (job) => {
+      calls.push(job);
+      if (calls.length === 1) return { text: 'Plan: cover boundary cases.' };
+      if (calls.length === 2) return { text: 'Added boundary tests.' };
+      reviewed.resolve();
+      return { text: 'Reviewed implementation.\nPASS', usage: { output_tokens: 17 } };
+    },
+  });
+  const run = engine.start(request);
+  try {
+    await Promise.all([checking.promise, reviewed.promise]);
+    assert.equal(run.results.tests.status, 'running');
+    assert.equal(run.results.signoff, undefined);
+    assert.deepEqual(
+      calls.map((job) => job.access),
+      ['read-only', 'workspace-write', 'read-only'],
+    );
+    assert.match(calls[1].prompt, /Plan: cover boundary/);
+    assert.match(calls[2].prompt, /Added boundary tests/);
+    assert.match(calls[2].prompt, /Fixture acceptance/);
+  } finally {
+    release.resolve();
+  }
+  await until(run, 'waiting');
+  assert.equal(engine.artifact(run.id, 'patch').data, 'example patch');
+  assert.throws(() => engine.artifact(run.id, 'report'));
+  engine.action(run.id, 'approve', run.gate);
+  await until(run, 'completed');
+  const config = structuredClone(engine.config);
+  config.factories[0].name = 'Changed after approval';
+  engine.save(config);
+  const after = reopen();
+  const report = JSON.parse(after.artifact(run.id, 'report').data);
+  assert.equal(after.get(run.id).factory.name, 'Feature delivery');
+  assert.equal(report.runId, run.id);
+  assert.equal(report.sourceRevision, 'fixture-sha');
+  assert.equal(report.steps.find((step) => step.node === 'Code review').usage.output_tokens, 17);
+  assert.equal(report.steps.at(-1).status, 'completed');
+  assert.match(report.steps.at(-1).text, /Approved/);
+  assert.equal(after.history[0].status, 'completed');
+});
+
+test('custom verification propagates the declared arguments and fails closed on a bad command', async (t) => {
+  const commands = [];
+  const { engine, request } = await fixture(t, {
+    runProjectCommand: async (cwd, argv, signal) => {
+      commands.push({ cwd, argv, signal });
+      throw new Error('Test fixture rejected this patch.');
+    },
+  });
+  const config = structuredClone(engine.config);
+  const factory = config.factories[0];
+  factory.repair = false;
+  const check = factory.layers[3].nodes[0];
+  check.checks = ['command'];
+  check.argv = ['unsupported'];
+  assert.throws(() => engine.save(config), /supported project command/);
+  check.argv = ['python', '-m', 'unittest', 'test folder'];
+  const saved = engine.save(config);
+  const run = engine.start({ ...request, revision: saved.revision });
+  await until(run, 'failed');
+  assert.equal(commands.length, 1);
+  assert.deepEqual(commands[0].argv, check.argv);
+  assert.equal(commands[0].cwd, run.workspace);
+  assert.equal(commands[0].signal.aborted, false);
+  assert.match(run.results.tests.error, /Test fixture rejected/);
+  assert.equal(run.results.signoff, undefined);
+});
+
+test('a failed run exposes only an unapproved diagnostic patch and retry discards it before rechecking', async (t) => {
+  let ready = false;
+  const { engine, request } = await fixture(t, {
+    runCheck: async () => {
+      if (!ready) throw Object.assign(new Error('Missing tool.'), { repairable: false });
+      return 'OK';
+    },
+  });
+  const failed = engine.start(request);
+  await until(failed, 'failed');
+  const dir = join(engine.root, 'runs', failed.id);
+  assert.equal(existsSync(join(dir, 'patch.txt')), false);
+  assert.equal(existsSync(join(dir, 'diagnostic.patch')), true);
+  assert.equal(failed.files[0].diagnostic, true);
+  assert.equal(engine.artifact(failed.id, 'patch').name, 'diagnostic.patch');
+  assert.throws(() => engine.artifact(failed.id, 'report'));
+  ready = true;
+  const resumed = engine.retry(failed.id);
+  assert.equal(existsSync(join(dir, 'diagnostic.patch')), false);
+  assert.throws(() => engine.artifact(failed.id, 'patch'));
+  await until(resumed, 'waiting');
+  assert.equal(engine.artifact(resumed.id, 'patch').name, 'feature.patch');
+  engine.action(resumed.id, 'approve', resumed.gate);
+  await until(resumed, 'completed');
+  assert.equal(
+    resumed.files.some((f) => f.diagnostic),
+    false,
+  );
+  assert.equal(resumed.files.length, 2);
+});
+
+test('an unavailable diagnostic diff never masks the original check failure', async (t) => {
+  const { engine, request } = await fixture(t, {
+    runCheck: async () => {
+      throw Object.assign(new Error('Original failure'), { repairable: false });
+    },
+    createPatch: async () => {
+      throw new Error('Unexpected link or special file');
+    },
+  });
+  const failed = engine.start(request);
+  await until(failed, 'failed');
+  assert.match(failed.events.at(-1).message, /Original failure/);
+  assert.equal(failed.files.length, 0);
+});
+
+test('changing the patch during human review cannot silently ship a different version', async (t) => {
+  let patch = 'first version';
+  const { engine, request } = await fixture(t, { createPatch: async () => patch });
+  const run = engine.start(request);
+  await until(run, 'waiting');
+  assert.equal(engine.artifact(run.id, 'patch').data, patch);
+  patch = 'different unapproved version';
+  engine.action(run.id, 'approve', run.gate);
+  await engine.active.done;
+  assert.equal(run.status, 'failed');
+  assert.equal(engine.artifact(run.id, 'patch').data, 'first version');
+  assert.throws(() => engine.artifact(run.id, 'report'));
+});
+
+test('repair includes check and review feedback, re-verifies, then respects rejection', async (t) => {
+  let attempts = 0,
+    reviews = 0,
+    verified = 0;
+  const writers = [];
+  const { engine, request } = await fixture(t, {
+    runCodex: async (job) => {
+      if (job.access === 'workspace-write') {
+        attempts++;
+        writers.push(job.prompt);
+      } else if (attempts && ++reviews === 1) {
+        return { text: 'Missing boundary coverage.\nREVISE' };
+      }
+      return { text: 'PASS' };
+    },
+    runCheck: async (_, name) => {
+      if (name === 'changes' && ++verified === 1) throw new Error('Malformed patch');
+      return 'OK';
+    },
+  });
+  const run = engine.start(request);
+  await until(run, 'waiting');
+  assert.equal(attempts, 2);
+  assert.equal(reviews, 2);
+  assert.equal(verified, 2);
+  assert.match(writers[1], /Malformed patch/);
+  assert.match(writers[1], /Missing boundary coverage/);
+  assert.equal(run.results.tests.previous.status, 'failed');
+  assert.equal(run.results.review.previous.status, 'failed');
+  engine.action(run.id, 'reject', run.gate);
+  await until(run, 'rejected');
+  assert.throws(() => engine.action(run.id, 'approve'));
+  assert.equal(run.results.handoff, undefined);
+  assert.throws(() => engine.artifact(run.id, 'report'));
+});
+
+test('repeated failed checks stop after one repair, or none when disabled', async (t) => {
+  let checks = 0;
+  const { engine, request } = await fixture(t, {
+    runCheck: async () => {
+      checks++;
+      throw new Error('Check failed');
+    },
+  });
+  const first = engine.start(request);
+  await until(first, 'failed');
+  assert.equal(checks, 2);
+  assert.equal(first.results.code.attempt, 2);
+  assert.equal(first.results.signoff, undefined);
+  assert.deepEqual(
+    first.files.map((f) => f.name),
+    ['diagnostic.patch'],
+  );
+  const next = structuredClone(engine.config);
+  next.factories[0].repair = false;
+  const { revision } = engine.save(next);
+  const second = engine.start({ ...request, revision });
+  await until(second, 'failed');
+  assert.equal(checks, 3);
+  assert.equal(second.results.code.attempt, 1);
+  assert.equal(second.results.signoff, undefined);
+});
+
+test('ambiguous review is a hard failure, not permission to continue or spend a repair', async (t) => {
+  const { engine, request } = await fixture(t, {
+    runCodex: async () => ({ text: 'PASS\nActually not sure.' }),
+  });
+  const run = engine.start(request);
+  await until(run, 'failed');
+  assert.match(run.results.review.error, /PASS/);
+  assert.equal(run.results.code.attempt, 1);
+  assert.equal(run.results.signoff, undefined);
+});
+
+test('stop reaches the running service and blocks later layers; one job owns the factory', async (t) => {
+  const started = Promise.withResolvers();
+  const { engine, request, reopen } = await fixture(t, {
+    runCodex: async ({ signal }) => {
+      started.resolve(signal);
+      await delay(5000, null, { signal });
+      return { text: 'Should never reach here' };
+    },
+  });
+  const run = engine.start(request);
+  const signal = await started.promise;
+  const draft = structuredClone(engine.config);
+  draft.factories[0].name = 'Draft while running';
+  const saved = engine.save(draft);
+  assert.equal(saved.factories[0].name, 'Draft while running');
+  assert.equal(run.factory.name, 'Feature delivery');
+  assert.notEqual(run.revision, saved.revision);
+  assert.throws(() => engine.start(request));
+  assert.throws(() => engine.action('wrong-id', 'stop'));
+  assert.throws(() => engine.action(run.id, 'approve'));
+  assert.equal(signal.aborted, false);
+  engine.action(run.id, 'stop');
+  assert.equal(signal.aborted, true);
+  await until(run, 'stopped');
+  assert.equal(reopen().get(run.id).results.planJob.status, 'stopped');
+  assert.equal(run.results.code, undefined);
+  assert.deepEqual(run.files, []);
+});
+
+test('configuration is revision-checked, validates dependencies and survives a restart', async (t) => {
+  const { engine, request, reopen } = await fixture(t);
+  const stale = structuredClone(engine.config);
+  const next = structuredClone(stale);
+  next.agents[0].model = 'test-model';
+  next.factories[0].layers[1].nodes[0].instructions = 'Look for regression cases.';
+  const saved = engine.save(next);
+  assert.equal(saved.revision, stale.revision + 1);
+  assert.throws(() => engine.save(stale));
+  assert.throws(() => engine.start(request));
+  for (const mutate of [
+    (config) => {
+      config.agents[2].access = 'workspace-write';
+    },
+    (config) => {
+      config.agents.shift();
+    },
+    (config) => {
+      config.factories[0].layers[1].nodes[0].id = 'brief';
+    },
+    (config) => {
+      config.factories[0].layers[3].nodes[0].checks = ['unsupported'];
+    },
+    (config) => {
+      config.factories[0].layers.at(-1).nodes[0].filename = '../parent';
+    },
+  ]) {
+    const invalid = structuredClone(saved);
+    mutate(invalid);
+    assert.throws(() => engine.save(invalid));
+  }
+  assert.deepEqual(reopen().config, saved);
+  assert.throws(() => engine.start({ ...request, revision: saved.revision, brief: '   ' }));
+  assert.deepEqual(engine.history, []);
+});
+
+test('a normal pause holds the next layer until resumed; stopping at a gate never delivers', async (t) => {
+  const { engine, request } = await fixture(t);
+  const run = engine.start(request);
+  engine.action(run.id, 'pause');
+  await until(run, 'paused');
+  assert.equal(run.results.brief.status, 'completed');
+  assert.equal(run.results.planJob, undefined);
+  assert.throws(() => engine.action(run.id, 'approve'));
+  engine.action(run.id, 'resume');
+  await until(run, 'waiting');
+  assert.equal(run.results.planJob.status, 'completed');
+  engine.action(run.id, 'stop');
+  await until(run, 'stopped');
+  assert.equal(run.results.signoff.status, 'stopped');
+  assert.equal(run.results.handoff, undefined);
+  assert.throws(() => engine.action(run.id, 'approve'));
+});
+
+test('a new read-only blueprint dispatches the saved profile and can deliver just a report', async (t) => {
+  const calls = [];
+  const { engine, reopen } = await fixture(t, {
+    runCodex: async (job) => {
+      calls.push(job);
+      return { text: 'No concerns.' };
+    },
+    createPatch: async () => {
+      throw new Error('No patch expected');
+    },
+    runCheck: async () => {
+      throw new Error('No checks expected');
+    },
+  });
+  const config = structuredClone(engine.config);
+  config.agents.push({
+    id: 'docs',
+    name: 'Documentation',
+    icon: 'bot',
+    access: 'read-only',
+    prompt: 'Assess clarity.',
+    model: 'test-model',
+    effort: 'low',
+    timeout: 55,
+  });
+  const layers = config.factories[0].layers;
+  config.factories.push({
+    id: 'docsAudit',
+    name: 'Documentation audit',
+    source: '',
+    repair: false,
+    layers: [
+      structuredClone(layers[0]),
+      {
+        id: 'audit',
+        name: 'Inspect',
+        nodes: [
+          {
+            id: 'inspect',
+            name: 'Audit',
+            type: 'agent',
+            agentId: 'docs',
+            instructions: 'Focus on setup.',
+            review: false,
+          },
+        ],
+      },
+      {
+        id: 'out',
+        name: 'Deliver',
+        nodes: [{ id: 'report', name: 'Report', type: 'output', filename: 'docs', patch: false }],
+      },
+    ],
+  });
+  const { revision } = engine.save(config);
+  const restored = reopen();
+  const run = restored.start({
+    revision,
+    mode: 'live',
+    factoryId: 'docsAudit',
+    brief: 'Study the README.',
+    criteria: 'Check commands.',
+  });
+  await until(run, 'completed');
+  assert.equal(calls.length, 1);
+  const [job] = calls;
+  assert.equal(job.access, 'read-only');
+  assert.equal(job.timeoutMs, 55000);
+  assert.equal(job.model, 'test-model');
+  assert.equal(job.effort, 'low');
+  assert.match(job.prompt, /Assess clarity/);
+  assert.match(job.prompt, /Focus on setup/);
+  assert.deepEqual(
+    run.files.map((file) => file.name),
+    ['docs-report.json'],
+  );
+});
+
+test('restart preserves the reviewed patch without restarting work or inventing approval', async (t) => {
+  let calls = 0;
+  const { engine, request, restartCopy } = await fixture(t, {
+    runCodex: async () => {
+      calls++;
+      return { text: 'PASS' };
+    },
+  });
+  const run = engine.start(request);
+  await until(run, 'waiting');
+  const countBeforeRestart = calls;
+  const restored = await restartCopy();
+  const snapshot = restored.get(run.id);
+  assert.equal(restored.history[0].status, 'interrupted');
+  assert.equal(snapshot.results.signoff.status, 'interrupted');
+  assert.equal(snapshot.gate, null);
+  assert.equal(snapshot.results.handoff, undefined);
+  assert.equal(restored.artifact(run.id, 'patch').data, 'example patch');
+  assert.throws(() => restored.action(run.id, 'approve'));
+  assert.ok(!restored.active);
+  assert.equal(calls, countBeforeRestart);
+});
+
+test('a delayed decision for a previous gate cannot approve a subsequent gate in the same run', async (t) => {
+  const { engine, request } = await fixture(t);
+  const config = structuredClone(engine.config);
+  const layers = config.factories[0].layers;
+  const secondGate = structuredClone(layers.at(-2));
+  secondGate.id = 'releaseGate';
+  secondGate.name = 'Release sign-off';
+  secondGate.nodes[0].id = 'releaseDecision';
+  layers.splice(-1, 0, secondGate);
+  const { revision } = engine.save(config);
+  const run = engine.start({ ...request, revision });
+  await until(run, 'waiting');
+  const previousGate = run.gate;
+  assert.throws(() => engine.action(run.id, 'approve'));
+  engine.action(run.id, 'approve', previousGate);
+  await until(run, 'waiting');
+  assert.equal(run.gate, 'releaseDecision');
+  assert.throws(() => engine.action(run.id, 'approve', previousGate));
+  assert.throws(() => engine.action(run.id, 'reject', previousGate));
+  assert.equal(run.status, 'waiting');
+  assert.equal(run.results.handoff, undefined);
+  engine.action(run.id, 'reject', run.gate);
+  await until(run, 'rejected');
+});

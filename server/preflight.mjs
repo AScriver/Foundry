@@ -1,0 +1,311 @@
+import { existsSync } from 'node:fs';
+import { mkdtemp, open, readFile, realpath, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { allNodes, checks, programs } from '../shared/blueprint.mjs';
+import {
+  inspectWorkspace,
+  prepareWorkspace,
+  requireOutsideSource,
+  runCheck,
+  workspaceLimits,
+} from './workspace.mjs';
+
+// No probing project tools with --version here. Even a version command can
+// load project configuration. Report only the local executable lookup.
+function tool(name) {
+  const exe = process.platform === 'win32' ? name + '.exe' : name;
+  const dirs = (process.env.PATH || '').split(path.delimiter).filter((dir) => path.isAbsolute(dir));
+  const found = dirs.find((dir) => existsSync(path.join(dir, exe)));
+  const alias = name === 'python' && /[\\/]Microsoft[\\/]WindowsApps[\\/]?$/i.test(found || '');
+  return { name, available: !!found && !alias, version: name === 'node' ? process.version : '' };
+}
+
+async function sample(cwd, name) {
+  const file = await open(path.join(cwd, name), 'r');
+  try {
+    const data = Buffer.alloc(64 * 1024);
+    const { bytesRead } = await file.read(data);
+    return data.toString('utf8', 0, bytesRead);
+  } finally {
+    await file.close();
+  }
+}
+
+function detect(files) {
+  const has = (pattern) => files.some((file) => pattern.test(file));
+  const stacks = [];
+  const runtimes = new Set(['git', 'node']);
+  for (const [name, program, pattern] of [
+    ['JavaScript', 'node', /\.(?:[cm]?js|jsx)$|(?:^|\/)package\.json$/i],
+    ['TypeScript', 'node', /\.(?:[cm]?ts|tsx)$|(?:^|\/)tsconfig\.json$/i],
+    ['Python', 'python', /\.py$|(?:^|\/)(?:pyproject\.toml|requirements[^/]*\.txt|Pipfile)$/i],
+    ['.NET', 'dotnet', /\.(?:cs|fs|vb|[cf]sproj|vbproj|slnx?)$/i],
+    ['Go', 'go', /\.go$|(?:^|\/)go\.mod$/i],
+    ['Rust', 'cargo', /\.rs$|(?:^|\/)Cargo\.toml$/i],
+    ['Java', 'java', /\.java$|(?:^|\/)(?:pom\.xml|build\.gradle(?:\.kts)?)$/i],
+    ['C/C++', null, /\.(?:c|cc|cpp|hpp|h)$|(?:^|\/)CMakeLists\.txt$/i],
+  ]) {
+    if (!has(pattern)) continue;
+    stacks.push(name);
+    if (program) runtimes.add(program);
+  }
+  if (!stacks.length) stacks.push(has(/\.(md|rst|txt)$/i) ? 'Documentation' : 'Other');
+  return { stacks, runtimes, has };
+}
+
+async function profile(cwd, files, has, warnings) {
+  const js = has(/\.[cm]?js$/i);
+  const nodeSuites = files.filter((name) =>
+    /(?:^|\/)(?:test(?:[-.][^/]*)?|[^/]+[.-]test|test\/.+)\.[cm]?[jt]s$/i.test(name),
+  );
+  const pythonSuites = files.filter((name) => /(?:^|\/)(?:test[^/]*|[^/]+_test)\.py$/i.test(name));
+  let node = nodeSuites.length > 0;
+  if (files.includes('package.json')) {
+    const manifest = await sample(cwd, 'package.json');
+    if (/"(?:dev|peer|optional)?dependencies"\s*:\s*\{\s*"/i.test(manifest))
+      warnings.push(
+        'Dependencies are not installed in the snapshot. Only committed files and local tools are available.',
+      );
+    if (node && /"test"\s*:\s*"[^"]*\b(?:jest|vitest|mocha|playwright|ava)\b/i.test(manifest)) {
+      const tests = await Promise.all(nodeSuites.slice(0, 5).map((name) => sample(cwd, name)));
+      if (!tests.some((text) => text.includes('node:test'))) {
+        node = false;
+        warnings.push(
+          'The package test script appears to use an external runner. Node tests do not invoke npm scripts.',
+        );
+      }
+    }
+  }
+  let python;
+  if (pythonSuites.length) {
+    const tests = await Promise.all(pythonSuites.slice(0, 5).map((name) => sample(cwd, name)));
+    const pytest =
+      !tests.some((text) => /\bunittest\b/.test(text)) &&
+      (has(/(?:^|\/)pytest\.ini$/i) || tests.some((text) => /\b(?:import|from) pytest\b/.test(text)));
+    if (pytest) {
+      python = ['python', '-B', '-m', 'pytest', '-p', 'no:cacheprovider'];
+      warnings.push('pytest must already be available to the selected Python interpreter.');
+    } else {
+      python = ['python', '-B', '-m', 'unittest', 'discover'];
+      const dirs = new Set(pythonSuites.map((name) => path.posix.dirname(name)));
+      if (dirs.size === 1 && !dirs.has('.')) python.push('-s', [...dirs][0]);
+      if (pythonSuites.every((name) => name.endsWith('_test.py'))) python.push('-p', '*_test.py');
+      if (dirs.size > 1)
+        warnings.push(
+          'Python tests span multiple directories. Confirm discovery coverage with a baseline run.',
+        );
+    }
+  }
+  // A solution inventory uses the installed SDK without restoring or building.
+  // Do not advertise it as a substitute for compilation or tests.
+  const solutions = files.filter((name) => /\.slnx?$/i.test(name));
+  const solution = solutions.length === 1 ? ['dotnet', 'sln', './' + solutions[0], 'list'] : undefined;
+  return { js, node, command: python || solution, has };
+}
+
+function wrongStack(argv, has) {
+  if (!Array.isArray(argv)) return false;
+  if (argv[0] === 'python' && argv.includes('-m') && (argv.includes('unittest') || argv.includes('pytest')))
+    return !has(/\.py$/i);
+  if (argv[0] === 'node' && argv.includes('--test')) return !has(/\.[cm]?[jt]s$/i);
+  if (argv[0] === 'dotnet' && argv[1] === 'sln' && argv.at(-1) === 'list') return !has(/\.slnx?$/i);
+  return false;
+}
+
+function checkProfile(nodes, report, detected, source) {
+  const { js, node, command, has } = detected;
+  const applicable = (n) => n.checks.filter((id) => id !== 'command' || !wrongStack(n.argv, has));
+  const selected = new Set(nodes.flatMap(applicable));
+  const recommended = ['changes'];
+  if (js) recommended.push('syntax');
+  if (node) recommended.push('tests');
+  if (command) recommended.push('command');
+  if (!source) recommended.push('scenario');
+  report.suggested = { checks: recommended, argv: command };
+  const incompatible = new Set();
+  function block(id, message) {
+    incompatible.add(id);
+    if (selected.has(id)) report.errors.push(message);
+  }
+  if (!js) block('syntax', 'JavaScript syntax needs JS, MJS or CJS source files.');
+  if (!node) block('tests', 'No compatible Node test files detected. Replace the Node tests check.');
+  if (source) block('scenario', 'Shipping scenarios apply only to the bundled example.');
+  const existingCommand = selected.has('command');
+  for (const [index, n] of nodes.entries()) {
+    const effective = applicable(n);
+    const next = effective.filter((id) => !incompatible.has(id));
+    if (index === 0 && !existingCommand) {
+      for (const id of recommended) {
+        if (!selected.has(id) && id !== 'changes') next.push(id);
+      }
+    }
+    if (!next.length) next.push('changes');
+    if (next.join() !== n.checks.join())
+      report.updates.push({
+        id: n.id,
+        name: n.name,
+        checks: next,
+        argv: next.includes('command') ? (effective.includes('command') ? n.argv : command) : undefined,
+      });
+  }
+}
+
+function inspectCommand(argv, has, report) {
+  if (
+    !Array.isArray(argv) ||
+    !programs.includes(argv[0]) ||
+    argv.length > 33 ||
+    argv.some((arg) => typeof arg !== 'string' || !arg.length || arg.length > 500 || arg.includes('\0'))
+  ) {
+    report.errors.push('Choose a supported project command with valid arguments.');
+    return;
+  }
+  const [program, action] = argv;
+  if (process.platform !== 'win32') report.errors.push('Project commands require the Windows Codex sandbox.');
+  if (wrongStack(argv, has))
+    report.errors.push(
+      'No matching source files for ' + program + ' verification. Replace the project command.',
+    );
+  if (program === 'dotnet' && ['test', 'build', 'publish', 'run'].includes(action)) {
+    if (!has(/\.(?:[cf]sproj|vbproj|slnx?)$/i)) report.errors.push('No .NET project or solution detected.');
+    else if (!argv.includes('--no-build') || !has(/(?:^|\/)bin\/.+\.dll$/i))
+      report.errors.push(
+        'A .NET build needs writable outputs. Use a check against committed binaries or an external build.',
+      );
+  }
+}
+
+function emptyReport() {
+  return {
+    ok: false,
+    errors: [],
+    warnings: [],
+    stacks: [],
+    revision: '',
+    tools: [],
+    updates: [],
+    limits: workspaceLimits,
+    baseline: { status: 'not-run', results: [] },
+    baselineChecks: [],
+  };
+}
+
+/** Static checks only. Also called by the live scheduler, before the first agent. */
+export async function preflightWorkspace(cwd, factory, signal) {
+  signal?.throwIfAborted();
+  const report = emptyReport();
+  const { files, size } = await inspectWorkspace(cwd, signal);
+  const { stacks, runtimes, has } = detect(files);
+  report.revision = await readFile(path.join(path.dirname(cwd), 'revision'), 'utf8');
+  Object.assign(report, { stacks, files: files.length, bytes: size });
+  const detected = await profile(cwd, files, has, report.warnings);
+  const graph = allNodes(factory);
+  const nodes = graph.filter((n) => n.type === 'check');
+  if (
+    !nodes.length &&
+    !graph.some((n) => n.type === 'scenario') &&
+    graph.some((n) => n.type === 'output' && n.patch)
+  )
+    report.warnings.push('No verification node. Add a check to validate the work before delivery.');
+  checkProfile(nodes, report, detected, factory.source);
+  if (stacks.includes('Python') && detected.command?.[0] !== 'python')
+    report.warnings.push('No Python tests detected. Add a project command when a test suite is available.');
+  if (stacks.includes('.NET'))
+    report.warnings.push(
+      'No restore or build runs automatically. .NET test/build usually needs writable bin and obj directories.',
+    );
+  if (detected.command?.[0] === 'dotnet')
+    report.warnings.push(
+      'The solution list checks project structure only. It does not compile or execute tests.',
+    );
+  if (stacks.some((stack) => ['Go', 'Rust', 'Java', 'C/C++'].includes(stack)))
+    report.warnings.push(
+      'No automatic build profile. Use a read-only project command or verify builds separately.',
+    );
+  if (has(/(?:^|\/)(?:requirements[^/]*\.txt|Pipfile|pyproject\.toml)$/i))
+    report.warnings.push(
+      'Python uses the server’s interpreter. No virtual environment or packages are installed.',
+    );
+  for (const n of nodes) {
+    for (const id of n.checks) {
+      if (!Object.hasOwn(checks, id)) report.errors.push('Unknown check in ' + n.name + '.');
+      if (id === 'command') {
+        inspectCommand(n.argv, has, report);
+        if (!programs.includes(n.argv?.[0])) continue;
+        runtimes.add(n.argv[0]);
+      }
+      // Diff, changed-file syntax and the starter holdout target the new behavior.
+      if (id === 'tests' || id === 'command')
+        report.baselineChecks.push({
+          nodeId: n.id,
+          node: n.name,
+          check: id,
+          argv: id === 'command' ? n.argv : undefined,
+        });
+    }
+  }
+  if (nodes.length && !report.baselineChecks.length)
+    report.warnings.push(
+      'No test suite or project command selected. Patch and syntax checks do not verify behavior.',
+    );
+  report.tools = [...runtimes].map(tool);
+  for (const runtime of report.tools) {
+    if (runtime.available) continue;
+    const required = nodes.some((n) => n.checks.includes('command') && n.argv?.[0] === runtime.name);
+    (required ? report.errors : report.warnings).push(runtime.name + ' not found on the server’s PATH.');
+  }
+  signal?.throwIfAborted();
+  report.ok = !report.errors.length;
+  return report;
+}
+
+async function runBaseline(cwd, report, signal) {
+  const { baseline, baselineChecks } = report;
+  baseline.status = 'skipped';
+  if (!report.ok || !baselineChecks.length) return;
+  for (const item of baselineChecks) {
+    signal?.throwIfAborted();
+    try {
+      const output = await runCheck(cwd, item.check, signal, item.argv);
+      baseline.results.push({ ...item, ok: true, output });
+    } catch (error) {
+      signal?.throwIfAborted();
+      const setup = error.repairable === false;
+      baseline.results.push({ ...item, ok: false, setup, output: error.message });
+      if (setup) report.errors.push(item.node + ': fix the baseline environment before starting.');
+      else report.warnings.push(item.node + ': a test already fails on this commit.');
+    }
+  }
+  baseline.status = baseline.results.every((item) => item.ok) ? 'passed' : 'failed';
+  report.ok = !report.errors.length;
+}
+
+/** Scan a disposable checkout, never a developer's working tree. */
+export async function preflight(factory, { baseline = false, signal, expectedRevision } = {}) {
+  signal?.throwIfAborted();
+  const root = await realpath(tmpdir());
+  let dir;
+  try {
+    if (factory.source) {
+      if (!path.isAbsolute(factory.source) || /^[\\/]{2}/.test(factory.source))
+        throw new Error('Use an absolute local Git repository path.');
+      requireOutsideSource(await realpath(factory.source), root);
+    }
+    dir = await mkdtemp(path.join(root, 'foundry-preflight-'));
+    const { cwd } = await prepareWorkspace(dir, factory.source, signal, factory.ref, expectedRevision);
+    const report = await preflightWorkspace(cwd, factory, signal);
+    if (baseline === true) await runBaseline(cwd, report, signal);
+    return report;
+  } catch (error) {
+    signal?.throwIfAborted();
+    return { ...emptyReport(), errors: [error.message] };
+  } finally {
+    if (dir) {
+      const target = await realpath(dir);
+      if (target !== dir || path.dirname(target) !== root)
+        throw new Error('Temporary directory moved; cleanup stopped.');
+      await rm(target, { recursive: true, force: true, maxRetries: 3 });
+    }
+  }
+}

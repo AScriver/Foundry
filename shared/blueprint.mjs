@@ -1,0 +1,476 @@
+import { ancestorIds, graphIssues } from './graph.mjs';
+
+export const checks = {
+  changes: ['Patch integrity', 'Require a change and check the diff for whitespace errors.'],
+  syntax: ['JavaScript syntax', 'Parse changed JS, MJS and CJS files with Node.'],
+  tests: ['Node tests', 'Run the project’s Node test suite in the snapshot.'],
+  command: ['Project command', 'Run a local tool in the Codex read-only sandbox. A nonzero exit blocks delivery.'],
+  scenario: ['Shipping scenarios', 'Check the example’s pricing contract outside the editable files.'],
+};
+export const types = {
+  input: 'Input',
+  agent: 'Agent',
+  check: 'Check',
+  condition: 'Condition',
+  scenario: 'Scenario',
+  gate: 'Gate',
+  output: 'Output',
+};
+export const operations = {
+  includes: 'Contains text',
+  excludes: 'Does not contain text',
+  exists: 'File exists',
+  absent: 'File is absent',
+};
+export const targets = {
+  brief: 'Task brief',
+  criteria: 'Acceptance criteria',
+  inputs: 'Earlier results',
+  file: 'Workspace file',
+  docs: 'Documentation-only diff',
+};
+export const art = ['planner', 'developer', 'reviewer', 'bot', 'terminal', 'shield'];
+export const efforts = ['', 'low', 'medium', 'high', 'xhigh', 'max'];
+export const programs = ['node', 'python', 'dotnet', 'go', 'cargo', 'git', 'java'];
+export const starterAgents = [
+  {
+    id: 'architect',
+    name: 'Planner',
+    icon: 'planner',
+    model: '',
+    effort: '',
+    access: 'read-only',
+    timeout: 300,
+    prompt:
+      'Inspect the project. Identify the smallest change that meets the brief, files to touch, boundary cases and commands to verify. Return a short actionable plan, not code.',
+  },
+  {
+    id: 'builder',
+    name: 'Developer',
+    icon: 'developer',
+    model: '',
+    effort: '',
+    access: 'workspace-write',
+    timeout: 900,
+    prompt:
+      'Implement the brief in this workspace, following project conventions. Add regression tests for the acceptance criteria. Preserve existing tests and public contracts. Verify your work; summarize edits, outcomes and unresolved problems. Do not commit.',
+  },
+  {
+    id: 'audit',
+    name: 'Reviewer',
+    icon: 'reviewer',
+    model: '',
+    effort: '',
+    access: 'read-only',
+    timeout: 420,
+    prompt:
+      'Independently compare the actual changed files with the brief, not just the author’s summary. Inspect edge cases, error handling, regressions, and test coverage. Flag concrete blockers with file locations. Keep optional suggestions separate.',
+  },
+];
+export const example = {
+  id: 'feature',
+  name: 'Feature delivery',
+  source: '',
+  repair: true,
+  maxRepairs: 1,
+  tokenBudget: 0,
+  layers: [
+    {
+      id: 'intake',
+      name: 'Intake',
+      nodes: [
+        {
+          id: 'brief',
+          type: 'input',
+          name: 'Task brief',
+          brief: 'Add free standard shipping for orders of $50 or more in shipping.mjs. Include boundary tests.',
+          criteria:
+            'shippingCents(subtotalCents, express = false) returns 500 below 5000 cents and 0 from 5000 onward. Express stays 1500. Preserve RangeError for invalid subtotals and the current API. All Node tests must pass.',
+        },
+      ],
+    },
+    {
+      id: 'plan',
+      name: 'Planning',
+      nodes: [
+        {
+          id: 'planJob',
+          type: 'agent',
+          name: 'Planner',
+          agentId: 'architect',
+          instructions: '',
+          review: false,
+        },
+      ],
+    },
+    {
+      id: 'build',
+      name: 'Build',
+      nodes: [
+        { id: 'code', type: 'agent', name: 'Developer', agentId: 'builder', instructions: '', review: false },
+      ],
+    },
+    {
+      id: 'verify',
+      name: 'Verification',
+      nodes: [
+        {
+          id: 'tests',
+          type: 'check',
+          name: 'Test suite',
+          checks: ['changes', 'syntax', 'tests', 'scenario'],
+        },
+        {
+          id: 'review',
+          type: 'agent',
+          name: 'Code review',
+          agentId: 'audit',
+          instructions: '',
+          review: true,
+        },
+      ],
+    },
+    {
+      id: 'approve',
+      name: 'Approval',
+      nodes: [
+        {
+          id: 'signoff',
+          type: 'gate',
+          name: 'Human review',
+          instructions:
+            'Read the patch and verification results. Approve only if the acceptance criteria are met and there are no unrelated changes.',
+        },
+      ],
+    },
+    {
+      id: 'deliver',
+      name: 'Delivery',
+      nodes: [{ id: 'handoff', type: 'output', name: 'Release bundle', filename: 'feature', patch: true }],
+    },
+  ],
+};
+// Branch on the files that were actually changed, not a writer's description.
+// Every path still requires a patch, fresh review, and a matching human decision.
+export function routedTemplate() {
+  const f = structuredClone(example);
+  f.name = 'Routed delivery';
+  f.requireApproval = true;
+  f.maxRepairs = 2;
+  const [code, review] = f.layers[3].nodes;
+  Object.assign(code, { name: 'Code checks', repairTo: 'code', outputName: 'Test evidence' });
+  Object.assign(review, {
+    join: 'any',
+    repairTo: 'code',
+    contextIds: ['planJob', 'code', 'classify', 'tests', 'docsPatch'],
+    instructions:
+      'Compare the actual change to the requested behavior. If this is a documentation-only patch, verify that documentation alone fulfills the brief. Require adequate tests for changed behavior.',
+  });
+  f.layers.splice(
+    3,
+    1,
+    {
+      id: 'class',
+      name: 'Routing',
+      nodes: [
+        {
+          id: 'classify',
+          name: 'Docs only?',
+          type: 'condition',
+          target: 'docs',
+          operator: 'docs',
+          previewBranch: 'no',
+        },
+      ],
+    },
+    {
+      id: 'verify',
+      name: 'Verification',
+      nodes: [
+        code,
+        { id: 'docsPatch', name: 'Docs checks', type: 'check', checks: ['changes', 'scenario'], repairTo: 'code' },
+      ],
+    },
+    { id: 'reviewLayer', name: 'Review', nodes: [review] },
+  );
+  f.edges = [
+    ['brief', 'planJob'],
+    ['planJob', 'code'],
+    ['code', 'classify'],
+    ['classify', 'tests', 'no'],
+    ['classify', 'docsPatch', 'yes'],
+    ['tests', 'review'],
+    ['docsPatch', 'review'],
+    ['review', 'signoff'],
+    ['signoff', 'handoff'],
+  ].map(([from, to, when = 'success']) => ({ from, to, when }));
+  return f;
+}
+export const defaultConfig = () => structuredClone({ revision: 1, agents: starterAgents, factories: [example] });
+export const allNodes = (factory) => factory.layers.flatMap((layer) => layer.nodes);
+export const byId = (list, id) => list.find((item) => item.id === id);
+// Run only on a copied draft after moving/removing nodes. Keep manual routing
+// manual, including an empty edge list; never reconnect around a deleted gate.
+export function pruneReferences(factory, agents) {
+  const order = new Map(factory.layers.flatMap((l, i) => l.nodes.map((n) => [n.id, i])));
+  if (factory.edges) factory.edges = factory.edges.filter((e) => order.get(e.from) < order.get(e.to));
+  const nodes = allNodes(factory);
+  for (const n of nodes) {
+    if (n.contextIds) {
+      const upstream = new Set(ancestorIds(factory, n.id));
+      n.contextIds = n.contextIds.filter((id) => upstream.has(id));
+    }
+    if (n.repairTo) {
+      const writer = byId(nodes, n.repairTo);
+      if (
+        !writer ||
+        order.get(writer.id) >= order.get(n.id) ||
+        (agents && byId(agents, writer.agentId)?.access !== 'workspace-write')
+      )
+        delete n.repairTo;
+    }
+  }
+  return factory;
+}
+export function ensure(ok, message) {
+  if (!ok) throw new Error(message);
+}
+export function validText(value, label, limit = 80, required = true) {
+  ensure(
+    typeof value === 'string' && !value.includes('\0') && value.length <= limit && (!required || value.trim()),
+    label + ' must be ' + (required ? '1' : '0') + '–' + limit + ' characters.',
+  );
+}
+function unique(list, kind, max) {
+  ensure(Array.isArray(list) && list.length <= max, 'Limit: ' + max + ' ' + kind + '.');
+  const ids = new Set();
+  for (const it of list) {
+    ensure(
+      it &&
+        typeof it.id === 'string' &&
+        /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/.test(it.id) &&
+        !Object.hasOwn(Object.prototype, it.id) &&
+        !ids.has(it.id),
+      'Invalid or duplicate ID in ' + kind + '.',
+    );
+    ids.add(it.id);
+    validText(it.name, 'Name', 60);
+  }
+}
+export function validateFileRule(rule) {
+  validText(rule?.path, 'Relative file path', 500);
+  const parts = rule.path.split(/[\\/]/);
+  ensure(
+    parts.every(
+      (part) =>
+        part &&
+        !['.', '..', '.git'].includes(part.toLowerCase()) &&
+        !/[<>:"|?*\x00-\x1f]|[ .]$/.test(part) &&
+        !/^(con|prn|aux|nul|com\d|lpt\d)(?:\.|$)/i.test(part),
+    ),
+    'Use a regular file inside the workspace, e.g. src/index.js. No parent paths, wildcards or .git files.',
+  );
+  ensure(
+    typeof rule.operator === 'string' && Object.hasOwn(operations, rule.operator),
+    'Choose a file comparison.',
+  );
+  if (['includes', 'excludes'].includes(rule.operator)) validText(rule.value, 'Expected text', 2000);
+}
+export function validateUtility(node) {
+  if (node.type === 'scenario') {
+    ensure(
+      Array.isArray(node.assertions) && node.assertions.length > 0 && node.assertions.length <= 20,
+      'A scenario requires 1–20 file assertions.',
+    );
+    node.assertions.forEach(validateFileRule);
+  } else if (node.type === 'condition') {
+    ensure(typeof node.target === 'string' && Object.hasOwn(targets, node.target), 'Choose a condition source.');
+    if (node.target === 'file') validateFileRule(node);
+    else if (node.target === 'docs') ensure(node.operator === 'docs', 'Choose documentation-only routing.');
+    else {
+      ensure(['includes', 'excludes'].includes(node.operator), 'Choose a text comparison.');
+      validText(node.value, 'Comparison text', 2000);
+    }
+    if (node.previewBranch !== undefined)
+      ensure(['yes', 'no'].includes(node.previewBranch), 'Choose a preview branch.');
+  } else throw new Error('Unknown utility type.');
+}
+
+function validateFactoryOptions(f) {
+  if (f.ref !== undefined) {
+    validText(f.ref, 'Git reference', 256, false);
+    ensure(
+      !f.ref || (/^[a-zA-Z0-9_][a-zA-Z0-9_./+#-]*$/.test(f.ref) && !f.ref.includes('..') && !f.ref.includes('//')),
+      'Choose a local branch, tag or commit. Leave blank for HEAD.',
+    );
+  }
+  if (f.maxRepairs !== undefined)
+    ensure(
+      Number.isInteger(f.maxRepairs) && f.maxRepairs >= 0 && f.maxRepairs <= 3,
+      'Choose 0–3 automatic repairs.',
+    );
+  if (f.tokenBudget !== undefined)
+    ensure(
+      Number.isSafeInteger(f.tokenBudget) && f.tokenBudget >= 0 && f.tokenBudget <= 100_000_000,
+      'Set the token budget to an integer between 0 and 100,000,000.',
+    );
+  if (f.requireApproval !== undefined)
+    ensure(typeof f.requireApproval === 'boolean', 'Choose whether approval is mandatory.');
+  if (f.lessons !== undefined) {
+    ensure(Array.isArray(f.lessons) && f.lessons.length <= 12, 'Keep up to 12 lessons in this factory.');
+    f.lessons.forEach((entry) => validText(entry, 'Lesson', 1800));
+  }
+}
+
+function validateRouting(f) {
+  if (f.edges === undefined) return;
+  ensure(Array.isArray(f.edges) && f.edges.length <= 512, 'Keep up to 512 connections.');
+  const nodes = new Set(allNodes(f).map((n) => n.id)),
+    seen = new Set();
+  for (const edge of f.edges) {
+    ensure(nodes.has(edge?.from) && nodes.has(edge?.to), 'A connection refers to a missing node.');
+    ensure(['success', 'failure', 'always', 'yes', 'no'].includes(edge.when), 'Choose a valid connection event.');
+    const key = [edge.from, edge.to, edge.when].join(':');
+    ensure(!seen.has(key), 'Remove the duplicate connection.');
+    seen.add(key);
+    if (edge.label !== undefined) validText(edge.label, 'Connection label', 100, false);
+  }
+}
+
+function validateNodeOptions(n, earlier, agents) {
+  if (n.join !== undefined) ensure(['all', 'any'].includes(n.join), 'Choose All or Any for the incoming routes.');
+  if (n.position !== undefined)
+    ensure(
+      n.position && [n.position.x, n.position.y].every((v) => Number.isFinite(v) && Math.abs(v) <= 100000),
+      'Invalid node position.',
+    );
+  if (n.outputName !== undefined) validText(n.outputName, 'Output label', 80, false);
+  if (n.contextIds !== undefined)
+    ensure(
+      Array.isArray(n.contextIds) &&
+        new Set(n.contextIds).size === n.contextIds.length &&
+        n.contextIds.every((id) => byId(earlier, id)),
+      'Select distinct context sources from earlier layers.',
+    );
+  if (n.repairTo !== undefined && n.repairTo !== '') {
+    const target = byId(earlier, n.repairTo);
+    ensure(
+      (n.type === 'check' || n.type === 'scenario' || (n.type === 'agent' && n.review)) &&
+        target?.type === 'agent' &&
+        byId(agents, target.agentId)?.access === 'workspace-write',
+      'Repair targets must be earlier writers. Check the repair settings for ' + n.name + '.',
+    );
+  }
+}
+
+export function validateConfig(config) {
+  unique(config.agents, 'agents', 100);
+  unique(config.factories, 'factories', 50);
+  ensure(config.factories.length, 'Keep at least one factory.');
+  for (const a of config.agents) {
+    ensure(art.includes(a.icon) && ['read-only', 'workspace-write'].includes(a.access), 'Invalid agent settings.');
+    validText(a.prompt, 'Agent instructions', 12000);
+    ensure(
+      typeof a.model === 'string' && /^(?:[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,119})?$/.test(a.model),
+      'Use a model ID or leave it blank.',
+    );
+    ensure(efforts.includes(a.effort), 'Unknown reasoning effort.');
+    ensure(
+      Number.isInteger(a.timeout) && a.timeout >= 30 && a.timeout <= 3600,
+      'Timeout must be 30–3600 seconds.',
+    );
+  }
+  for (const f of config.factories) {
+    validText(f.source, 'Project path', 1024, false);
+    ensure(typeof f.repair === 'boolean', 'Choose a repair policy.');
+    validateFactoryOptions(f);
+    unique(f.layers, 'layers', 16);
+    const nodes = allNodes(f);
+    unique(nodes, 'nodes', 48);
+    validateRouting(f);
+    ensure(
+      f.layers.length >= 2 &&
+        f.layers[0].nodes[0]?.type === 'input' &&
+        f.layers.at(-1).nodes[0]?.type === 'output',
+      'Start with a brief and end with an output.',
+    );
+    for (const [i, l] of f.layers.entries()) {
+      ensure(Array.isArray(l.nodes) && l.nodes.length <= 4, 'Each layer supports up to four nodes.');
+      for (const n of l.nodes) {
+        ensure(typeof n.type === 'string' && Object.hasOwn(types, n.type), 'Unknown node type.');
+        validateNodeOptions(
+          n,
+          f.layers.slice(0, i).flatMap((layer) => layer.nodes),
+          config.agents,
+        );
+        if (n.type === 'condition' || n.type === 'scenario') validateUtility(n);
+        if (n.type === 'input') {
+          ensure(!i && l.nodes.length === 1, 'One brief starts each factory.');
+          validText(n.brief, 'Brief', 12000, false);
+          validText(n.criteria, 'Acceptance criteria', 8000, false);
+        }
+        if (n.type === 'agent') {
+          const a = byId(config.agents, n.agentId);
+          ensure(a, 'Assign an agent to ' + n.name + '.');
+          ensure(typeof n.review === 'boolean', 'Choose the agent’s review policy.');
+          validText(n.instructions, 'Node instructions', 6000, false);
+          if (a.access === 'workspace-write') {
+            ensure(
+              l.nodes.length === 1,
+              'A writer needs its own layer. Move it out of ' + l.name + ' before running in parallel.',
+            );
+            ensure(!n.review, 'A blocking reviewer must be read-only.');
+          }
+        }
+        if (n.type === 'check')
+          ensure(
+            Array.isArray(n.checks) &&
+              n.checks.length > 0 &&
+              n.checks.length <= Object.keys(checks).length &&
+              new Set(n.checks).size === n.checks.length &&
+              n.checks.every((c) => Object.hasOwn(checks, c)),
+            'Select at least one valid check.',
+          );
+        if (n.type === 'check' && n.checks.includes('command')) {
+          ensure(
+            Array.isArray(n.argv) && n.argv.length <= 33 && programs.includes(n.argv[0]),
+            'Choose a supported project command and at most 32 arguments.',
+          );
+          n.argv.forEach((a) => validText(a, 'Argument', 500));
+        }
+        if (n.type === 'gate') {
+          validText(n.instructions, 'Approval instructions', 4000);
+          ensure(l.nodes.length === 1, 'Approval needs its own layer.');
+        }
+        if (n.type === 'output') {
+          ensure(i === f.layers.length - 1 && l.nodes.length === 1, 'Output must be last.');
+          ensure(
+            typeof n.patch === 'boolean' &&
+              typeof n.filename === 'string' &&
+              /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,59}$/.test(n.filename),
+            'Use a file prefix with letters, numbers, _ or -.',
+          );
+        }
+      }
+    }
+  }
+  return config;
+}
+export function validateStart(factory, brief, criteria, agents) {
+  validText(brief, 'Task brief', 12000);
+  validText(criteria, 'Acceptance criteria', 8000);
+  ensure(factory.layers.length > 2, 'Add a working layer between the brief and output.');
+  for (const layer of factory.layers)
+    ensure(layer.nodes.length, 'Add a node to ' + layer.name + ' or remove that layer.');
+  ensure(
+    !factory.source || !allNodes(factory).some((n) => n.checks?.includes('scenario')),
+    'Shipping scenarios are specific to the example. Remove that check for a Git project.',
+  );
+  const problems = graphIssues(factory, agents);
+  if (problems.length) throw new Error(problems.join('\n'));
+  if (factory.requireApproval)
+    ensure(
+      allNodes(factory).some((n) => n.type === 'gate'),
+      'Add a human approval gate or update the approval policy in Factory settings.',
+    );
+}

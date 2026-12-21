@@ -1,0 +1,270 @@
+import assert from 'node:assert/strict';
+import childProcess from 'node:child_process';
+import { EventEmitter } from 'node:events';
+import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { isAbsolute, join } from 'node:path';
+import { PassThrough } from 'node:stream';
+import { test } from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
+import { detectCodex, runCodex, runProjectCommand } from '../server/codex.mjs';
+
+const request = { cwd: process.cwd(), prompt: 'line 1\n--model fake & "args" 🧰' };
+const complete = {
+  type: 'turn.completed',
+  usage: { input_tokens: 31, cached_input_tokens: 17, output_tokens: 8 },
+};
+const answer = { type: 'item.completed', item: { type: 'agent_message', text: 'Done ✓' } };
+
+// No account, CLI install, or API usage is needed for this suite.
+function fakeInstall(t) {
+  const previous = process.env.CODEX_APP_RUNTIME_CLI_PATH;
+  process.env.CODEX_APP_RUNTIME_CLI_PATH = process.execPath;
+  t.after(() => {
+    if (previous === undefined) delete process.env.CODEX_APP_RUNTIME_CLI_PATH;
+    else process.env.CODEX_APP_RUNTIME_CLI_PATH = previous;
+  });
+  const original = childProcess.execFile;
+  t.mock.method(childProcess, 'execFile', (path, args, options, callback) => {
+    if (path === process.execPath && args[0] === '--version') return callback(null, 'codex-cli 1.2.3-alpha.1\n');
+    if (path === process.execPath && args[1] === '--help') return callback(null, '--no-subagents');
+    return original(path, args, options, callback);
+  });
+}
+
+function fakeSession(t, events, code = 0) {
+  fakeInstall(t);
+  const seen = { prompt: '' };
+  t.mock.method(childProcess, 'spawn', (path, args, options) => {
+    Object.assign(seen, { path, args, options });
+    const child = Object.assign(new EventEmitter(), {
+      stdin: new PassThrough(),
+      stdout: new PassThrough(),
+      stderr: new PassThrough(),
+    });
+    child.stdin.setEncoding('utf8').on('data', (chunk) => {
+      seen.prompt += chunk;
+    });
+    child.stdin.on('end', () => {
+      child.stderr.end('Secret from CLI stderr');
+      const wire = Buffer.from(events.map((event) => JSON.stringify(event)).join('\r\n'));
+      for (let i = 0; i < wire.length; i += 3) child.stdout.write(wire.subarray(i, i + 3));
+      child.stdout.end();
+      child.emit('close', code);
+    });
+    return child;
+  });
+  return seen;
+}
+
+test('detects version; prompts go through stdin, not shell arguments or logs', async (t) => {
+  const seen = fakeSession(t, [
+    { type: 'thread.started' },
+    { type: 'turn.started' },
+    { type: 'item.started', item: { type: 'command_execution', command: 'Secret command' } },
+    { type: 'item.completed', item: { type: 'reasoning', text: 'Secret reasoning' } },
+    { type: 'item.completed', item: { type: 'file_change', status: 'failed' } },
+    { type: 'error', message: 'stream disconnected; reconnecting' },
+    answer,
+    complete,
+  ]);
+  assert.deepEqual(await detectCodex(), { available: true, path: process.execPath, version: '1.2.3-alpha.1' });
+  const labels = [];
+  const result = await runCodex({ ...request, onEvent: (value) => labels.push(value) });
+  assert.deepEqual(result, { text: 'Done ✓', usage: complete.usage });
+  assert.deepEqual(labels, [
+    'Codex session started',
+    'Agent working',
+    'Running a workspace command',
+    'File edit failed',
+  ]);
+  assert.equal(seen.path, process.execPath);
+  assert.equal(seen.options.shell, false);
+  assert.equal(seen.options.windowsHide, true);
+  assert.equal(seen.options.cwd, request.cwd);
+  assert.equal(seen.prompt, request.prompt);
+  assert.equal(seen.args.at(-1), '-');
+  assert.equal(seen.args.includes('features.prefer_mxc=true'), process.platform === 'win32');
+  const offset = seen.args.indexOf('-a');
+  assert.deepEqual(seen.args.slice(offset, offset + 7), [
+    '-a',
+    'never',
+    'exec',
+    '--json',
+    '--ephemeral',
+    '--sandbox',
+    'read-only',
+  ]);
+  assert.ok(!seen.args.includes('--model') && !seen.args.includes(request.prompt));
+  assert.ok(seen.args.includes('--no-subagents'));
+  assert.ok(!seen.args.some((arg) => arg.startsWith('model_reasoning_effort=')));
+});
+
+test('passes explicit model, reasoning effort, and workspace-write sandbox', async (t) => {
+  const seen = fakeSession(t, [answer, complete]);
+  await runCodex({ ...request, model: 'provider/my-model', effort: 'high', access: 'workspace-write' });
+  assert.equal(seen.args[seen.args.indexOf('--model') + 1], 'provider/my-model');
+  assert.ok(seen.args.includes('model_reasoning_effort="high"'));
+  assert.ok(seen.args.includes('workspace-write'));
+  assert.ok(!seen.args.includes('--trust'));
+});
+
+test('rejects unsupported access, invalid options, and aborted requests without spawning', async (t) => {
+  const spawn = t.mock.method(childProcess, 'spawn', () => assert.fail('Unexpected spawn'));
+  await assert.rejects(runCodex({ ...request, access: 'danger-full-access' }), /sandbox/);
+  await assert.rejects(runCodex({ ...request, model: '--trust' }), /model/);
+  await assert.rejects(runCodex({ ...request, effort: 'other' }), /effort/);
+  await assert.rejects(runCodex({ ...request, signal: AbortSignal.abort() }), { name: 'AbortError' });
+  assert.equal(spawn.mock.callCount(), 0);
+});
+
+for (const [name, events, code, expected] of [
+  ['failed turn', [answer, { type: 'turn.failed', error: { message: '401 Secret token' } }], 0, /sign-in/],
+  ['missing final text', [complete], 0, /without a final message/],
+  [
+    'commentary without final text',
+    [{ ...answer, item: { ...answer.item, phase: 'commentary' } }, complete],
+    0,
+    /without a final message/,
+  ],
+  ['incomplete stream', [answer], 0, /before completing/],
+  ['unsuccessful process', [answer, complete], 1, /exit 1/],
+]) {
+  test('rejects ' + name + ' without leaking raw diagnostics', async (t) => {
+    fakeSession(t, events, code);
+    await assert.rejects(
+      runCodex(request),
+      (error) => expected.test(error.message) && !error.message.includes('Secret'),
+    );
+  });
+}
+
+// Launch only disposable Node fixtures, with a short self-expiry even if the test fails.
+for (const mode of ['cancel', 'timeout']) {
+  test(mode + ' stops a running process tree', async (t) => {
+    fakeInstall(t);
+    const spawn = childProcess.spawn;
+    const controller = new AbortController();
+    let grandchild;
+    t.mock.method(childProcess, 'spawn', (_path, _args, options) => {
+      const child = spawn(
+        process.execPath,
+        [
+          '-e',
+          `
+        const nested = require('node:child_process').spawn(process.execPath, ['-e', 'setTimeout(() => {}, 8000)'],
+          { windowsHide: true, stdio: 'ignore' });
+        console.log(JSON.stringify({ type: 'thread.started', pid: nested.pid }));
+      `,
+        ],
+        options,
+      );
+      child.stdout.once('data', (line) => {
+        grandchild = JSON.parse(String(line)).pid;
+      });
+      return child;
+    });
+    await assert.rejects(
+      runCodex({
+        ...request,
+        timeoutMs: mode === 'timeout' ? 1000 : 5000,
+        signal: controller.signal,
+        onEvent: () => {
+          if (mode === 'cancel') controller.abort();
+        },
+      }),
+      mode === 'cancel' ? { name: 'AbortError' } : /timed out/,
+    );
+    assert.ok(Number.isInteger(grandchild));
+    const alive = () => {
+      try {
+        process.kill(grandchild, 0);
+        return true;
+      } catch (error) {
+        return error.code !== 'ESRCH';
+      }
+    };
+    for (let i = 0; i < 40 && alive(); i++) await delay(50);
+    assert.equal(alive(), false, 'nested process survived the stop');
+  });
+}
+
+test('project checks reject shells, paths, and invalid arguments before launching', async (t) => {
+  const launch = t.mock.method(childProcess, 'spawn', () => assert.fail('Unexpected spawn'));
+  for (const argv of [[], ['cmd', '/c', 'echo'], ['pwsh'], [process.execPath], ['node', null], ['node', 'a\0b']])
+    await assert.rejects(runProjectCommand(request.cwd, argv), /supported test program|arguments/);
+  assert.equal(launch.mock.callCount(), 0);
+});
+
+test(
+  'project checks pass literal argv only to the read-only Codex sandbox',
+  { skip: process.platform !== 'win32' },
+  async (t) => {
+    fakeInstall(t);
+    const worker = t.mock.method(childProcess, 'spawn', (path, args, options) => {
+      assert.equal(path, process.execPath);
+      assert.equal(options.shell, false);
+      assert.deepEqual(args.slice(0, 7), [
+        '-c',
+        'features.prefer_mxc=true',
+        'sandbox',
+        '--include-managed-config',
+        '--permission-profile',
+        ':read-only',
+        '--',
+      ]);
+      assert.ok(isAbsolute(args[7]) && args[7].endsWith('node.exe'));
+      assert.deepEqual(args.slice(8), ['--test', 'example & data.mjs']);
+      assert.ok(!Object.hasOwn(options.env, 'OPENAI_API_KEY'));
+      const child = Object.assign(new EventEmitter(), { stdout: new PassThrough(), stderr: new PassThrough() });
+      queueMicrotask(() => {
+        child.stdout.end('x'.repeat(50000) + 'end marker');
+        child.stderr.end('token=private-value');
+        child.emit('close', 3);
+      });
+      return child;
+    });
+    await assert.rejects(
+      runProjectCommand(request.cwd, ['node', '--test', 'example & data.mjs']),
+      (error) =>
+        error.message.length < 4000 &&
+        /exit 3/.test(error.message) &&
+        /end marker/.test(error.message) &&
+        /redacted/.test(error.message) &&
+        !/private-value/.test(error.message),
+    );
+    assert.equal(worker.mock.callCount(), 1);
+  },
+);
+
+// Optional real sandbox integration; runs only local fixtures, not inference.
+test(
+  'installed Codex sandbox runs Node tests, prevents project writes and propagates failure',
+  {
+    skip: process.platform !== 'win32' || process.env.FOUNDRY_TEST_SANDBOX !== '1',
+  },
+  async (t) => {
+    const { runProjectCommand: check } = await import('../server/codex.mjs?local-integration');
+    const dir = mkdtempSync(join(tmpdir(), 'foundry-command-'));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    writeFileSync(
+      join(dir, 'sample.test.mjs'),
+      `
+    import test from 'node:test';
+    import assert from 'node:assert/strict';
+    import { writeFileSync } from 'node:fs';
+    test('sandbox fixture', () => {
+      assert.equal(process.env.FOUNDRY_TEST_SANDBOX, undefined);
+      assert.throws(() => writeFileSync('forbidden.txt', 'unexpected'));
+    });
+  `,
+    );
+    const result = await check(dir, ['node', '--test']);
+    assert.match(result, /sandbox fixture/);
+    assert.match(result, /exit 0/);
+    await assert.rejects(
+      check(dir, ['node', '-e', 'console.error("failed marker"); process.exit(7)']),
+      (error) => /exit 7/.test(error.message) && /failed marker/.test(error.message),
+    );
+  },
+);

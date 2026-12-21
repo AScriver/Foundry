@@ -1,0 +1,459 @@
+.designer .design-viewport {
+  background:
+    radial-gradient(ellipse at center, #292b3d25, transparent 75%),
+    radial-gradient(circle, #2d3039 0.9px, transparent 1.2px) var(--dx) var(--dy) / var(--dots) var(--dots);
+  overflow: hidden;
+  touch-action: none;
+  cursor: grab;
+}
+.designer .design-viewport.moving,
+.designer .design-viewport.moving * {
+  cursor: grabbing;
+}
+.designer .design-viewport.connecting {
+  cursor: crosshair;
+}
+.designer .machine-plane {
+  position: absolute;
+  inset: 0 auto auto 0;
+  transform-origin: 0 0;
+}
+.designer .designer-lane {
+  container-type: inline-size;
+}
+.designer .designer-lane:last-of-type:after {
+  display: none;
+}
+.designer .lane-heading {
+  position: absolute;
+  top: 16px;
+  left: 0;
+  right: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+}
+.designer .layer-label {
+  margin: 0;
+  max-width: calc(100% - 25px);
+  padding: 0 6px;
+}
+.designer .layer-label:only-child {
+  max-width: 96%;
+}
+.designer .lane-heading .icon {
+  width: 20px;
+  height: 20px;
+  color: #838998;
+  pointer-events: auto;
+  border-radius: 6px;
+  border: 1px solid transparent;
+}
+.designer .lane-heading .icon:hover,
+.designer .lane-heading .icon:focus-visible {
+  color: var(--orange);
+  border-color: #ff804b55;
+  background: #ff804b10;
+}
+@container (max-width:170px) {
+  .designer .layer-label {
+    font-size: 10px;
+    letter-spacing: 0.55px;
+    gap: 6px;
+  }
+  .designer .layer-label span {
+    font-size: 10px;
+    letter-spacing: 0;
+  }
+}
+@container (max-width:117px) {
+  .designer .layer-label span {
+    display: none;
+  }
+}
+@container (max-width:70px) {
+  .designer .layer-label b,
+  .designer .lane-heading .icon {
+    display: none;
+  }
+  .designer .layer-label span {
+    display: inline;
+  }
+}
+.designer .station {
+  position: absolute;
+  isolation: isolate;
+}
+.designer .machine {
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  cursor: grab;
+}
+.designer .grip {
+  color: #747986;
+}
+.designer .monitoring .machine,
+.designer.monitoring .machine {
+  cursor: pointer;
+}
+.designer .machine-head .grip {
+  margin-right: -4px;
+}
+.designer .station.moved {
+  z-index: 10;
+  filter: drop-shadow(0 12px 16px #0006);
+}
+.designer .station.moved .machine,
+.designer .station.available .machine {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 16%, transparent);
+}
+.designer .station.available .machine {
+  cursor: crosshair;
+}
+.designer .station.moved.conflict .machine {
+  border-color: var(--red);
+  box-shadow: 0 0 0 3px #fd656933;
+}
+.designer .machine.skipped {
+  border-style: dashed;
+  opacity: 0.6;
+}
+.designer .station .diverter {
+  width: 110px;
+  max-width: 100%;
+  height: auto;
+}
+.designer .machine.running .diverter {
+  animation: bob 1.3s ease-in-out infinite;
+}
+.designer .station .port {
+  z-index: 2;
+  width: 24px;
+  height: 28px;
+  top: calc(50% - 14px);
+  padding: 0;
+  border: 0;
+  background: none;
+  box-shadow: none;
+  display: grid;
+  place-items: center;
+  cursor: crosshair;
+}
+.designer .station .port.in {
+  left: -12px;
+}
+.designer .station .port.out {
+  right: -12px;
+}
+.designer .station .port:before {
+  content: '';
+  width: 12px;
+  height: 12px;
+  border: 2px solid #858da0;
+  border-radius: 50%;
+  background: #15161b;
+  transition:
+    border-color 0.15s,
+    transform 0.15s;
+}
+.designer .station:hover .port:before {
+  border-color: var(--accent);
+}
+.designer .station .port:is(.available, .armed, :hover, :focus-visible):before {
+  border-color: var(--accent);
+  transform: scale(1.25);
+  box-shadow:
+    0 0 0 3px color-mix(in srgb, var(--accent) 13%, transparent),
+    0 0 9px #0003;
+}
+.designer .station .port:is(.armed, :hover):before {
+  background: var(--accent);
+}
+.designer.monitoring .station .port {
+  pointer-events: none;
+}
+.designer.monitoring .station.completed .port:before {
+  border-color: var(--good);
+}
+.designer.monitoring .station.running .port:before {
+  border-color: var(--orange);
+}
+.designer .join-label {
+  position: absolute;
+  left: -1px;
+  top: calc(50% - 32px);
+  pointer-events: none;
+  color: #bac3d3;
+  background: #16191f;
+  border: 1px solid #424651;
+  border-radius: 0 5px 5px 0;
+  font: 10px var(--mono);
+  text-transform: uppercase;
+  padding: 1px 4px;
+}
+/* A wide transparent hit stroke keeps small lines selectable without making
+   them visually heavy. It never intercepts a connection drag's drop target. */
+.designer .route-svg {
+  position: absolute;
+  overflow: visible;
+  pointer-events: none;
+  fill: none;
+}
+[data-route] {
+  --wire-color: #9098ab;
+}
+[data-route='yes'] {
+  --wire-color: #74d4a4;
+}
+[data-route='no'] {
+  --wire-color: #ffba69;
+}
+[data-route='failure'] {
+  --wire-color: #ff898e;
+}
+[data-route='always'] {
+  --wire-color: #b79af8;
+}
+[data-route='repair'] {
+  --wire-color: #f8b065;
+}
+.designer .graph-wire {
+  pointer-events: visiblePainted;
+  cursor: pointer;
+  outline: none;
+}
+.designer .graph-wire .wire-hit {
+  stroke: transparent;
+  stroke-width: 17;
+  pointer-events: stroke;
+}
+.designer .graph-wire .wire {
+  stroke: color-mix(in srgb, var(--wire-color) 70%, #17181d);
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.designer .graph-wire[data-route='repair'] .wire {
+  stroke-dasharray: 5 5;
+}
+.designer .graph-wire.unused {
+  opacity: 0.38;
+}
+.designer .graph-wire.unused .wire {
+  stroke-dasharray: 4 6;
+}
+.designer .graph-wire.passed .wire,
+.designer .graph-wire.passed .arrow {
+  stroke: #4cb38b;
+}
+.designer .graph-wire.flow .wire {
+  stroke: #875338;
+}
+.designer .graph-wire.flow .pulse {
+  stroke: var(--orange);
+  stroke-width: 3;
+}
+.designer .graph-wire .arrow {
+  stroke: var(--wire-color);
+}
+.designer .graph-wire rect {
+  fill: #181b23;
+  stroke: color-mix(in srgb, var(--wire-color) 50%, #252932);
+  stroke-width: 1;
+}
+.designer .graph-wire text {
+  font: 10px var(--mono);
+  fill: var(--wire-color);
+}
+.designer .graph-wire:is(:hover, :focus-visible) {
+  opacity: 1;
+}
+.designer .graph-wire:is(:hover, :focus-visible) :is(.wire, .arrow, rect) {
+  stroke: var(--orange);
+}
+.designer .graph-wire:is(:hover, :focus-visible) .wire {
+  stroke-width: 3;
+}
+.designer .graph-wire:is(:hover, :focus-visible) text {
+  fill: #ffe2cc;
+}
+.designer .drawing-wire {
+  stroke: var(--orange);
+  stroke-width: 2.5;
+  stroke-linecap: round;
+  stroke-dasharray: 5 6;
+  pointer-events: none;
+}
+.designer .tools {
+  z-index: 5;
+}
+.designer .tools.manage button {
+  gap: 7px;
+}
+.designer .tools .route-expand {
+  width: 12px;
+  height: 12px;
+  color: var(--muted);
+}
+.designer .drawing-hint {
+  position: absolute;
+  bottom: 19px;
+  left: 50%;
+  transform: translateX(-50%);
+  max-width: calc(100% - 570px);
+  background: #282531;
+  border: 1px solid #4f4e64;
+  color: #dedbea;
+  z-index: 6;
+  padding: 0 12px;
+  border-radius: 9px;
+  box-shadow: 0 3px 20px #0004;
+  font-weight: 520;
+  font-size: 12px;
+}
+.designer .drawing-hint > span {
+  text-overflow: ellipsis;
+  overflow: hidden;
+}
+.designer .drawing-hint.blocked {
+  background: #392527;
+  color: #ffa69e;
+  border-color: #763e40;
+}
+.designer .drawing-hint:hover {
+  filter: brightness(1.2);
+}
+.designer .route-list {
+  display: grid;
+  gap: 5px;
+  min-width: 0;
+}
+.designer .route-list button {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 17px minmax(0, 1fr) auto;
+  align-items: center;
+  height: auto;
+  min-height: 42px;
+  text-align: left;
+  padding: 9px 12px;
+  column-gap: 10px;
+  row-gap: 3px;
+  border: 1px solid #343641;
+  background-color: #17181d;
+}
+.designer .route-list button:hover {
+  background: #23252c;
+  border-color: #505463;
+}
+.designer .route-list span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.designer .route-list small {
+  grid-column: 1/-1;
+  white-space: normal;
+}
+.designer .route-list .lucide,
+.designer .wire-ends > .lucide {
+  color: var(--muted);
+}
+.designer .route-list code,
+.designer .route-tag {
+  padding: 3px 7px;
+  color: var(--wire-color);
+  background: color-mix(in srgb, var(--wire-color) 10%, transparent);
+  border-radius: 5px;
+  font-size: 11px;
+  display: inline-flex;
+  gap: 4px;
+  align-items: center;
+}
+.designer .route-list code .lucide {
+  color: var(--good);
+}
+.designer .wire-ends {
+  display: flex;
+  gap: 12px;
+  align-items: center;
+}
+.designer .wire-ends div {
+  flex: 1;
+  min-width: 0;
+  display: grid;
+  gap: 4px;
+}
+.designer .wire-ends b {
+  text-transform: capitalize;
+}
+.designer .routing-issues {
+  padding: 12px;
+  background: #352326;
+  border: 1px solid #64373a;
+  border-radius: 8px;
+  color: #ffb2a8;
+}
+.designer .routing-issues b {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  font-size: 13px;
+}
+.designer .routing-issues ul {
+  padding-left: 20px;
+  font-size: 12px;
+  line-height: 1.6;
+  margin: 6px 0 0;
+}
+.designer dialog header > div {
+  min-width: 0;
+}
+.designer dialog pre {
+  max-height: 44vh;
+  overflow: auto;
+}
+@media (max-width: 1100px) {
+  .designer .drawing-hint {
+    left: 44%;
+    max-width: calc(100% - 540px);
+  }
+}
+@media (max-width: 825px) {
+  .designer .tools.manage button span,
+  .designer .tools .route-expand {
+    display: none;
+  }
+  .designer .drawing-hint {
+    left: 52%;
+    max-width: calc(100% - 370px);
+  }
+}
+@media (max-width: 560px) {
+  .designer .tools.zoom button:not(.icon) {
+    width: 42px;
+    font-size: 11px;
+  }
+  .designer .tools.manage button {
+    padding: 0 7px;
+  }
+  .designer .drawing-hint {
+    left: 50%;
+    bottom: 56px;
+    max-width: 95%;
+  }
+}
+@media (max-height: 790px) {
+  .designer .lane-heading {
+    top: 9px;
+  }
+  .designer .drawing-hint {
+    bottom: 12px;
+  }
+}
+@media (max-width: 560px) and (max-height: 790px) {
+  .designer .drawing-hint {
+    bottom: 54px;
+  }
+}

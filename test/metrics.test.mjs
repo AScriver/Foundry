@@ -1,0 +1,191 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  analyzeRuns,
+  compareVariants,
+  compareQuality,
+  median,
+  summarizeRun,
+  variantId,
+} from '../shared/metrics.mjs';
+
+const at = (s) => new Date(Date.UTC(2026, 0, 1, 0, 0, s)).toISOString();
+const usage = { input_tokens: 20, cached_input_tokens: 15, output_tokens: 4 };
+const step = (from, to, status = 'completed', extra) => ({
+  started: at(from),
+  finished: at(to),
+  attempt: 1,
+  status,
+  ...extra,
+});
+function run(changes) {
+  return summarizeRun({
+    id: 'run-a',
+    brief: 'Add a test',
+    criteria: 'private acceptance criteria',
+    mode: 'live',
+    revision: 1,
+    started: at(0),
+    finished: at(30),
+    status: 'completed',
+    sourceRevision: 'commit-1',
+    factory: {
+      id: 'factory-a',
+      name: 'Alpha',
+      source: 'private source',
+      layers: [
+        {
+          nodes: [
+            { id: 'work', type: 'agent', name: 'Writer', agentId: 'w' },
+            { id: 'check', type: 'check', name: 'Verify' },
+            { id: 'gate', type: 'gate', name: 'Approve' },
+          ],
+        },
+      ],
+    },
+    agents: [{ id: 'w', access: 'workspace-write', prompt: 'private worker prompt' }],
+    results: {
+      work: step(0, 15, 'completed', { usage, text: 'private tool result' }),
+      check: step(10, 24),
+      gate: step(24, 30),
+    },
+    events: [
+      { label: 'Approve', message: 'Waiting for your decision.', time: at(25) },
+      { label: 'Decision', message: 'Approved.', time: at(30) },
+    ],
+    ...changes,
+  });
+}
+
+test('legacy gates use the decision event, not the full gate; parallel times are not added', () => {
+  const data = run();
+  assert.equal(data.workMs, 25000);
+  assert.equal(data.waitMs, 5000);
+  assert.equal(data.tokens, 24);
+  assert.equal(data.cached, 15);
+  assert.equal(data.firstPass, true);
+  assert.equal(data.decisions, 1);
+  assert.doesNotMatch(JSON.stringify(data), /private/);
+  assert.equal(run({ events: [] }).workMs, null);
+  assert.equal(run({ events: [] }).elapsedMs, 30000);
+  assert.equal(median([undefined, 2, null, 1, 4, 9]), 3);
+});
+
+test('repairs retain failed attempts and token history; skipped and gate nodes are not bottlenecks', () => {
+  const data = run({
+    results: {
+      work: step(10, 15, 'completed', { attempt: 2, usage, previous: step(0, 7, 'completed', { usage }) }),
+      check: step(15, 17, 'completed', { attempt: 2, previous: step(7, 10, 'failed') }),
+      gate: { status: 'skipped' },
+    },
+    events: [],
+  });
+  assert.equal(data.tokens, 48);
+  assert.equal(data.repairs, 1);
+  assert.equal(data.firstPass, false);
+  const stats = analyzeRuns([data]);
+  assert.equal(stats.nodes.length, 2);
+  assert.equal(stats.nodes[0].failed, 1);
+  assert.equal(stats.nodes[0].failureRun, data.id);
+  assert.equal(stats.nodes[0].attempts, 2);
+  assert.equal(stats.nodes[0].medianMs, 2500);
+  assert.equal(stats.workMs, 30000);
+});
+
+test('decision, pause and retry idle intervals are distinct and missing usage is not zero', () => {
+  const data = run({
+    repairs: 1,
+    retryCount: 1,
+    idleMs: 10000,
+    pauseMs: 3000,
+    decisions: [
+      { action: 'revise', comment: 'private feedback', waitMs: 3000 },
+      { action: 'approve', waitMs: 2000 },
+    ],
+    results: { work: step(0, 2), gate: step(21, 30) },
+  });
+  assert.equal(data.elapsedMs, 20000);
+  assert.equal(data.waitMs, 8000);
+  assert.equal(data.workMs, 12000);
+  assert.equal(data.firstPass, false);
+  assert.equal(data.decisions, 2);
+  assert.equal(data.changesRequested, 1);
+  assert.equal(data.tokens, null);
+  assert.equal(data.partial, true);
+  assert.doesNotMatch(JSON.stringify(data), /private/);
+});
+
+test('live metrics exclude simulations and unfinished or abandoned work; operator rejection is a noncompletion', () => {
+  const records = [
+    run(),
+    run({ status: 'failed' }),
+    run({ status: 'rejected' }),
+    run({ status: 'stopped' }),
+    run({ mode: 'preview' }),
+    run({ status: 'running', finished: null }),
+    run({ status: 'interrupted' }),
+  ];
+  const live = analyzeRuns(records);
+  assert.equal(live.runs.length, 3);
+  assert.equal(live.excluded, 3);
+  assert.equal(live.successes, 1);
+  assert.equal(live.firstPass, 1);
+  assert.equal(live.tokens, 72);
+  assert.equal(analyzeRuns(records, 'preview').tokens, null);
+  assert.equal(analyzeRuns(records, 'preview').runs.length, 1);
+  assert.equal(analyzeRuns(records, 'live', 'unknown').runs.length, 0);
+});
+
+test('actionable failure categories never carry raw tool output into future guidance', () => {
+  const data = run({
+    status: 'failed',
+    results: {
+      check: step(4, 6, 'failed', { error: 'Patch integrity: No changes to hand off. private output' }),
+    },
+  });
+  const stats = analyzeRuns([data]);
+  assert.equal(stats.nodes[0].failureReason, 'empty');
+  assert.doesNotMatch(JSON.stringify(stats), /private/);
+});
+
+test('benchmarks pair latest exact task + criteria + source, never simulations or missing baselines', () => {
+  const old = run({ id: 'old', status: 'failed' });
+  const a = run({ id: 'latest', finished: at(38) });
+  const b = run({ revision: 2, id: 'new' });
+  const mismatches = [
+    { brief: 'Else' },
+    { criteria: 'other test' },
+    { sourceRevision: 'commit-2' },
+    { sourceRevision: null },
+    { mode: 'preview' },
+    { status: 'interrupted' },
+  ].map((changes) => run({ revision: 2, ...changes }));
+  const compare = (list) => compareVariants(list, variantId(a), variantId(b));
+  assert.equal(compare([a, ...mismatches]).pairs.length, 0);
+  const matched = compare([old, b, a, ...mismatches]);
+  assert.deepEqual(
+    matched.pairs.map((pair) => pair.map((r) => r.id)),
+    [['latest', 'new']],
+  );
+  assert.equal(matched.rows[0].a, 1);
+  assert.equal(matched.rows[3].a, 33000);
+  assert.equal(matched.rows[3].b, 25000);
+  const failed = compare([old, b]);
+  assert.equal(failed.rows[0].a, 0);
+  assert.equal(failed.rows[3].a, null);
+  assert.equal(failed.rows[4].b, null);
+  assert.equal(compareVariants([a, b], variantId(a), variantId(a)).pairs.length, 0);
+});
+test('faster runs cannot obscure removed or skipped approval and check evidence', () => {
+  const a = run(),
+    b = run({ results: { work: step(0, 3), gate: step(3, 4, 'skipped') } });
+  assert.deepEqual(
+    compareQuality([
+      [a, b],
+      [a, a],
+      [a, { ...b, status: 'failed' }],
+      [b, a],
+    ]),
+    { lost: 1, regressed: 1, unverified: 1 },
+  );
+});

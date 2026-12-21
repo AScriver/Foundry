@@ -1,0 +1,117 @@
+.case-actions,
+.case-empty {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.case-actions > input {
+  flex: 1;
+}
+.case-actions > b {
+  flex: 1;
+  overflow-wrap: anywhere;
+}
+.case-actions > select {
+  max-width: 210px;
+  margin-left: auto;
+  font-size: 13px;
+}
+.case-actions > svg,
+.case-empty > svg {
+  color: var(--orange);
+}
+.case-import {
+  align-self: flex-start;
+}
+.case-empty {
+  flex-direction: column;
+  text-align: center;
+  padding: 30px 25px;
+  border: 1px dashed #454751;
+  border-radius: 10px;
+  background: #17191e;
+}
+.case-empty p {
+  max-width: 390px;
+}
+.case-entry,
+.case-side,
+.case-copy {
+  border: 1px solid #343740;
+  border-radius: 10px;
+  background: #17191f;
+  overflow-wrap: anywhere;
+  padding: 14px 16px;
+}
+.case-entry,
+.case-side {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+.case-entry > p {
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.case-entry .case-actions:last-child {
+  justify-content: flex-end;
+  flex-wrap: wrap;
+}
+.case-entry button:not(.icon),
+.case-actions button.ghost {
+  height: 32px;
+  font-size: 12px;
+}
+.case-entry summary,
+.case-side summary,
+.case-copy summary {
+  font-size: 13px;
+  cursor: pointer;
+}
+.case-copy p,
+.case-entry details p {
+  margin-top: 8px;
+}
+.case-copy b {
+  display: block;
+  margin-top: 12px;
+  font-size: 13px;
+}
+.case-sides {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+.case-side .field > span {
+  color: #ff9568;
+}
+.case-side + .case-side .field > span {
+  color: #abb5ff;
+}
+.case-side select {
+  font-size: 13px;
+  margin-bottom: 5px;
+}
+.case-side pre {
+  white-space: pre-wrap;
+}
+@media (max-width: 550px) {
+  .case-sides {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .case-actions {
+    gap: 6px;
+  }
+  .case-actions > select {
+    max-width: 56%;
+  }
+  .case-entry {
+    padding: 11px;
+  }
+  .case-entry button:not(.icon) {
+    padding: 0 9px;
+    gap: 5px;
+  }
+}

@@ -1,0 +1,352 @@
+.status.configured {
+  color: #88ddbb;
+  border-color: #244437;
+  background: #152b23;
+}
+.status.revised,
+.status.queued {
+  color: #ffc083;
+}
+.status.blocked {
+  color: #ff958d;
+}
+.status.skipped {
+  color: #929aab;
+}
+.count {
+  font: 11px var(--mono);
+  background: #36323a;
+  color: #ffa975;
+  padding: 2px 5px;
+  border-radius: 4px;
+}
+.undo-group,
+.input-badges {
+  display: flex;
+  align-items: center;
+}
+.undo-group {
+  gap: 2px;
+  padding-right: 4px;
+}
+.input-badges {
+  gap: 7px;
+  flex-wrap: wrap;
+}
+.input-badges code {
+  border: 1px solid #373a43;
+  background: #202128;
+  color: #c7ccda;
+  font: 11px var(--mono);
+  border-radius: 5px;
+  padding: 5px 8px;
+  overflow-wrap: anywhere;
+}
+.evidence details details {
+  margin-left: 12px;
+}
+.popup.right {
+  left: auto;
+  right: 0;
+}
+.bar .menu:has([aria-label='Factory tools']) {
+  flex: none;
+  margin-left: -7px;
+}
+.bar .menu:has(.factory-name) {
+  min-width: 90px;
+}
+.agent-entry {
+  min-width: 0;
+  position: relative;
+  max-width: 480px;
+}
+.agent-entry .agent-card {
+  height: 100%;
+  width: 100%;
+}
+.agent-entry .agent-card > .row {
+  padding-right: 27px;
+}
+.agent-entry .fork {
+  position: absolute;
+  right: 12px;
+  top: 14px;
+}
+.version-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(145px, 1fr));
+  gap: 8px;
+}
+.version-grid div,
+.task,
+.well {
+  background: #1b1c22;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  padding: 16px;
+  overflow-wrap: anywhere;
+}
+.version-grid small {
+  display: block;
+  margin-bottom: 6px;
+}
+.row.wrap,
+.task .row {
+  flex-wrap: wrap;
+}
+.task {
+  margin-bottom: 12px;
+}
+.task p {
+  white-space: pre-wrap;
+  max-height: 160px;
+  overflow: auto;
+  margin: 10px 0 12px;
+}
+.task .row > code:first-child {
+  color: var(--orange);
+  margin-right: 5px;
+  font-size: 13px;
+}
+.task details {
+  margin: 0;
+}
+.task details summary {
+  font-size: 12px;
+}
+.well {
+  display: grid;
+  justify-items: center;
+  gap: 12px;
+  padding: clamp(24px, 7vh, 90px) 18px;
+  margin-bottom: 24px;
+  text-align: center;
+  background: radial-gradient(ellipse at top, #251e1c, transparent 72%), #16171d;
+}
+.well p {
+  max-width: 420px;
+}
+.well > svg {
+  color: var(--orange);
+  width: 34px;
+  height: 34px;
+  margin-bottom: 10px;
+}
+.queue-active {
+  margin-bottom: 18px;
+  max-width: 100%;
+  white-space: normal;
+  height: auto;
+  min-height: 40px;
+}
+.top .return {
+  color: #ffc598;
+  border-color: #543727;
+}
+.bar .spacer {
+  flex-shrink: 1;
+}
+@media (min-width: 901px) and (max-width: 1130px) {
+  .top {
+    gap: 10px;
+    padding: 0 16px;
+  }
+  .top nav {
+    gap: 16px;
+  }
+  .brand:after {
+    margin: 0 6px;
+  }
+  .bar {
+    padding: 0 17px;
+    gap: 7px;
+  }
+  .top .return {
+    font-size: 0;
+    gap: 0;
+  }
+}
+@media (max-width: 980px) {
+  .top nav {
+    gap: 14px;
+  }
+  .top .guide-link,
+  .top .return {
+    font-size: 0;
+    gap: 0;
+  }
+  .top .divider {
+    display: none;
+  }
+  .top {
+    gap: 10px;
+  }
+  .top .runtime {
+    font-size: 11px;
+  }
+}
+@media (max-width: 900px) {
+  .bar .undo-group {
+    gap: 0;
+    padding: 0;
+  }
+  .top nav button {
+    font-size: 12px;
+  }
+  .top nav {
+    gap: 12px;
+  }
+  .top .brand:after {
+    display: none;
+  }
+  .top {
+    padding-inline: 12px;
+  }
+  .bar .status.configured {
+    display: none;
+  }
+  .top .runtime {
+    font-size: 0;
+    gap: 4px;
+  }
+  .bar {
+    gap: 6px;
+  }
+}
+@media (max-width: 800px) {
+  .top nav button > svg {
+    display: none;
+  }
+  .bar > .menu:has(.factory-name) {
+    flex-shrink: 1;
+  }
+  .bar .divider {
+    display: none;
+  }
+  .bar .popup {
+    max-width: calc(100vw - 36px);
+  }
+}
+@media (max-width: 720px) {
+  .top nav {
+    gap: 5px;
+  }
+  .top .guide-link {
+    font-size: 12px;
+    gap: 3px;
+  }
+  .top .runtime {
+    font-size: 11px;
+  }
+  .top nav button {
+    gap: 3px;
+  }
+  .bar > .menu:has([aria-label='Factory tools']) .popup {
+    left: auto;
+    right: 0;
+  }
+  .bar {
+    gap: 6px;
+  }
+  .undo-group button {
+    width: 28px;
+  }
+  .bar .clock {
+    display: none;
+  }
+  .bar .menu:has(.factory-name) {
+    max-width: 60vw;
+  }
+  .bar .spacer {
+    min-width: 100%;
+    height: 0;
+  }
+  .bar .menu:has([aria-label='Factory tools']) {
+    margin: 0;
+  }
+  .bar .factory-settings {
+    margin-left: auto;
+  }
+  .row.wrap {
+    gap: 6px;
+  }
+  .page > .inner > header {
+    flex-wrap: wrap;
+  }
+}
+@media (max-width: 450px) {
+  .top nav button {
+    font-size: 11px;
+  }
+  .bar {
+    padding-inline: 9px;
+    gap: 4px;
+  }
+  .bar button:not(.icon) {
+    padding-inline: 8px;
+    gap: 4px;
+  }
+  .bar .run-name {
+    max-width: 45vw;
+  }
+  .bar .menu:has(.factory-name) {
+    max-width: 49vw;
+  }
+  .bar .status.draft {
+    display: none;
+  }
+  .bar button.preview-btn > svg,
+  .bar button.back-edit > svg {
+    display: none;
+  }
+  .bar > .menu > .popup {
+    width: 223px;
+  }
+  .top {
+    gap: 5px;
+  }
+  .top nav .count {
+    display: none;
+  }
+  .bar .undo-group button {
+    width: 25px;
+  }
+  .bar .back-edit {
+    font-size: 11px;
+  }
+  .bar .run-name strong {
+    font-size: 16px;
+  }
+}
+.token-clock {
+  font: 11px var(--mono);
+  color: #a5abbd;
+}
+.queue-active {
+  margin-right: 10px;
+}
+@media (max-width: 980px) {
+  .token-clock {
+    display: none;
+  }
+}
+.review-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 8px;
+}
+.review-grid button {
+  flex-direction: column;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 7px;
+  height: auto;
+  padding: 12px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  text-align: left;
+}
+.review-grid button span {
+  max-width: 100%;
+}
