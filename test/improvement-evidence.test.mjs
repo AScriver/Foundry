@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { evaluateImprovement } from '../server/improvement-evidence.mjs';
+import { commandPasses, evaluateImprovement } from '../server/improvement-evidence.mjs';
 
 // Synthetic version of the routed project run, augmented with gate verification.
 function fixture(docs = false) {
@@ -61,6 +61,84 @@ test('only a completed docs branch can omit the local project command', () => {
   assert.ok(evaluateImprovement(r).eligible);
   r.results.classify.branch = 'no';
   assert.equal(evaluateImprovement(r).eligible, false);
+});
+
+const tap = '# tests 3\n# suites 1\n# pass 2\n# fail 0\n# cancelled 0\n# skipped 1\n# todo 0\n';
+const dotnet = 'Passed!  - Failed: 0, Passed: 3, Skipped: 0, Total: 3, Duration: 9 ms - Example.dll';
+
+test('test counts require a recognized test runner and positive summary, not executable name or exit code', () => {
+  for (const [argv, output, passed] of [
+    [['node', '--test'], tap, 2],
+    [['node', '--test'], tap.replaceAll('#', 'ℹ'), 2],
+    [['python', '-B', '-m', 'unittest', 'discover'], 'Ran 4 tests in 0.5s\n\nOK (skipped=1)', 3],
+    [['python', '-m', 'pytest'], '=== 1 passed in 0.03s ===', 1],
+    [['dotnet', 'test', 'Example.csproj'], dotnet, 3],
+    [['cargo', 'test'], 'test result: ok. 5 passed; 0 failed; 0 ignored;', 5],
+    [['go', 'test', '-v'], '--- PASS: TestBoundary (0.00s)\nPASS\nok  packages', 1],
+    [['node', 'print.mjs', '--test'], tap, 0],
+    [['node', '--test'], tap + tap.replace('pass 2', 'pass 0'), 0],
+    [['node', '--test'], 'Exit 0', 0],
+    [['python', '-B', '-m', 'unittest'], 'Ran 2 tests in 0.1s\n\nOK (skipped=2)', 0],
+    [['dotnet', 'sln', 'Example.sln', 'list'], dotnet, 0],
+    [['dotnet', 'build'], dotnet, 0],
+    [['dotnet', 'test'], 'Total tests: 0', 0],
+    [['git', 'status'], tap, 0],
+  ]) assert.equal(commandPasses('command', argv, output), passed, argv.join(' ') + ' · ' + output);
+});
+
+function project() {
+  const r = fixture();
+  Object.assign(r.factory, { source: 'project', fullVerification: false, requireApproval: true });
+  r.expectedRevision = r.sourceRevision;
+  r.baseline = { status: 'passed', results: [
+    { nodeId: 'tests', check: 'command', argv: ['node', '--test'], ok: true, output: tap },
+  ] };
+  r.results.tests.testCounts = { command: 2 };
+  return r;
+}
+
+test('project eligibility binds both test counts to the verified path; a solution listing does not count', () => {
+  const r = project();
+  const check = r.factory.layers[3].nodes[0];
+  const result = r.baseline.results[0];
+  const eligible = () => evaluateImprovement(r, true).eligible;
+  assert(eligible());
+  delete r.results.tests.testCounts;
+  assert(!eligible());
+  r.results.tests.testCounts = { command: 1 };
+  result.output = tap.replace('pass 2','pass 0');
+  assert(!eligible());
+  result.output = dotnet;
+  check.argv = result.argv = ['dotnet', 'sln', './Example.sln', 'list'];
+  assert(!eligible());
+  check.argv = result.argv = ['dotnet', 'test', './Tests.csproj'];
+  assert(eligible());
+  result.argv = ['dotnet', 'test', 'Other.csproj'];
+  assert(!eligible());
+});
+
+test('project profiles require matching, nonempty, unskipped evidence on the base and reviewed candidate', () => {
+  const r = project();
+  const eligible = () => evaluateImprovement(r, true).eligible;
+  r.factory.layers[3].nodes[0].checks = ['changes'];
+  r.factory.verification = { kind: 'dotnet', project: 'App.csproj', tests: 'Tests.csproj', restore: true, build: true };
+  r.baseline.results = [{ check: 'profile', ok: true }];
+  const proof = { sourceRevision: r.sourceRevision, tests: 1, skipped: 0, passed: true, restored: true, built: true };
+  r.baseline.projectVerification = { ...proof };
+  const gate = r.results.signoff;
+  assert(!eligible());
+  gate.projectVerification = { ...proof, patchId: r.approval.patchId };
+  assert(eligible());
+  for (const choice of [r.baseline, gate]) {
+    for (const invalid of [{ passed:false }, { built:false }, { restored:false }, { tests:0 }, { skipped:1 }, { sourceRevision:'wrong' }]) {
+      const before = choice.projectVerification;
+      choice.projectVerification = { ...before, ...invalid };
+      assert(!eligible());
+      choice.projectVerification = before;
+    }
+  }
+  gate.projectVerification.patchId = 'stale';
+  assert(!eligible());
 });
 
 test('reject missing, stale, disconnected or untrusted evidence', () => {

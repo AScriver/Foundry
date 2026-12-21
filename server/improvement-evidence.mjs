@@ -1,5 +1,66 @@
-import { allNodes, byId, reviewVerdict } from '../shared/blueprint.mjs';
+import { allNodes, byId, reviewVerdict, verifiedProfile, verifiedProject } from '../shared/blueprint.mjs';
 import { summarizeRun } from '../shared/metrics.mjs';
+
+const positive = (number) => Number.isSafeInteger(number) && number > 0;
+
+// Only recognize test entry points; a command that inventories a project or
+// compiles it is useful, but exit status alone is not behavioral evidence.
+export function testRunner(argv) {
+  if (!Array.isArray(argv)) return;
+  const [exe, command, subcommand] = argv;
+  if (exe === 'node' && command === '--test') return 'node';
+  if (exe === 'python' && command === '-m' && ['unittest', 'pytest'].includes(subcommand)) return subcommand;
+  if (exe === 'python' && command === '-B' && subcommand === '-m' &&
+      ['unittest', 'pytest'].includes(argv[3])) return argv[3];
+  if (['dotnet', 'cargo', 'go'].includes(exe) && command === 'test') return exe;
+}
+
+// Parse the complete captured report, before the UI clips or combines checks.
+// A known command with an unrecognized reporter or no positive count is not proof.
+export function commandPasses(check, argv, report) {
+  if (typeof report !== 'string') return 0;
+  const text = report.replace(/\r/g, '').trim();
+  if (check === 'tests') return Number(/^(\d+) Node test\(s\) passed\./.exec(text)?.[1] || 0);
+  if (check !== 'command') return 0;
+  function last(pattern) {
+    const count = Number([...text.matchAll(pattern)].at(-1)?.[1]);
+    return positive(count) ? count : 0;
+  }
+  switch (testRunner(argv)) {
+    case 'node':
+      return last(/^[#ℹ] tests \d+\n[#ℹ] suites \d+\n[#ℹ] pass (\d+)\n[#ℹ] fail 0$/gm);
+    case 'unittest': {
+      const result = /(?:^|\n)Ran (\d+) tests? in [^\n]+\n+OK(?: \(([^\n]+)\))?$/.exec(text);
+      if (!result) return 0;
+      const omitted = [...(result[2] || '').matchAll(/(?:skipped|expected failures)=(\d+)/g)]
+        .reduce((n, match) => n + Number(match[1]), 0);
+      const count = Number(result[1]) - omitted;
+      return positive(count) ? count : 0;
+    }
+    case 'pytest':
+      return last(/^=*\s*(\d+) passed(?:, [\d\w ]+)* in \d+(?:\.\d+)?s\s*=*$/gm);
+    case 'dotnet':
+      return last(/^Passed!\s+-\s+Failed:\s*0,\s+Passed:\s*(\d+),\s+Skipped:\s*\d+,\s+Total:\s*\d+/gm);
+    case 'cargo':
+      return [...text.matchAll(/^test result: ok\. (\d+) passed; 0 failed;/gm)]
+        .reduce((n, match) => n + Number(match[1]), 0);
+    case 'go':
+      return /^ok\s+\S+/m.test(text) ? [...text.matchAll(/^--- PASS: Test\S+/gm)].length : 0;
+    default:
+      return 0;
+  }
+}
+
+export function baselinePasses(baseline, factory, revision) {
+  if (baseline?.status !== 'passed' || !Array.isArray(baseline.results) ||
+      !baseline.results.every((result) => result.ok === true)) return 0;
+  if (factory.verification) {
+    const proof = baseline.projectVerification;
+    return verifiedProfile(proof, factory.verification, revision) && proof.skipped === 0 ? proof.tests : 0;
+  }
+  // The same tests may run in multiple nodes, so don't sum duplicate suites.
+  return Math.max(0, ...baseline.results.map((r) => commandPasses(r.check, r.argv, r.output)));
+}
 
 // Follow the edges that actually fired, not every possible path in the blueprint.
 function upstream(results, id) {
@@ -100,10 +161,28 @@ export function evaluateImprovement(run, project = false) {
   const checks = afterWriter.filter((n) => n.type === 'check').flatMap((n) => n.checks);
   const docs = afterWriter.findLast((n) => n.type === 'condition' && n.target === 'docs');
   if (!checks.includes('changes')) blockers.push('Check patch integrity after the final edit.');
-  if ((!docs || results[docs.id].branch !== 'yes') && !checks.some((c) => ['tests', 'command'].includes(c)))
+  const code = !docs || results[docs.id].branch !== 'yes';
+  if (!project && code && !checks.some((c) => ['tests', 'command'].includes(c)))
     blockers.push('Run project tests or a project command on the final code.');
   if (project) {
     const baseline = run.baseline?.results;
+    const proof = step?.projectVerification;
+    if (factory.verification) {
+      if (!verifiedProject(proof, factory.verification, patchId, sourceRevision) || proof.skipped !== 0 ||
+          !baselinePasses(run.baseline, factory, sourceRevision))
+        blockers.push('Verify the project profile on both the original revision and the reviewed patch with passing tests and no skips.');
+    } else if (code && !afterWriter.some(node => node.type === 'check' && node.checks.some(check => {
+      if (check !== 'tests' && (check !== 'command' || !testRunner(node.argv))) return false;
+      const report = results[node.id];
+      // Built-in Node checks before structured counters included this exact
+      // count header in their check text. Never borrow it for a command.
+      const passed = report.testCounts?.[check] ??
+        (check === 'tests' ? Number(/^(\d+) Node test\(s\) passed\./m.exec(report.text || '')?.[1]) : 0);
+      if (!positive(passed)) return false;
+      return baseline?.some(r => r.nodeId === node.id && r.check === check &&
+        (check === 'tests' || JSON.stringify(r.argv) === JSON.stringify(node.argv)) &&
+        positive(commandPasses(check, r.argv, r.output)));
+    }))) blockers.push('Require a positive test count on the baseline and final code. Inventory and build commands do not run tests.');
     const verifiedChecks = afterWriter
       .filter((n) => n.type === 'check')
       .every((node) =>
@@ -125,7 +204,8 @@ export function evaluateImprovement(run, project = false) {
       run.expectedRevision !== sourceRevision ||
       !verifiedChecks ||
       run.baseline?.status !== 'passed' ||
-      !baseline?.length ||
+      !Array.isArray(baseline) ||
+      (!factory.verification && !baseline.length) ||
       !baseline.every((result) => result.ok === true)
     )
       blockers.push('Require the project’s passing baseline, configured checks and final approval.');

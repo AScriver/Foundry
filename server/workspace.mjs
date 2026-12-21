@@ -5,11 +5,12 @@ import { copyFile, lstat, mkdir, readFile, readdir, realpath, rm, writeFile } fr
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { runProjectCommand } from './codex.mjs';
+import { checkProjectPath, inScope, normalizeScope } from '../shared/scope.mjs';
 
 const execute = promisify(execFile);
 const MiB = 1024 * 1024;
-const maxFiles = 10_000;
-const maxBytes = 64 * MiB;
+const maxFiles = 50_000;
+const maxBytes = 512 * MiB;
 const maxPatch = 2 * MiB;
 const decode = (bytes) => new TextDecoder('utf-8', { fatal: true }).decode(bytes);
 
@@ -37,7 +38,7 @@ const gitEnv = {
   GIT_NO_REPLACE_OBJECTS: '1',
 };
 
-async function command(file, args, cwd, signal, { env, input, limit = MiB, binary = false } = {}) {
+async function command(file, args, cwd, signal, { env, input, limit = MiB } = {}) {
   signal?.throwIfAborted();
   const task = execute(file, args, {
     cwd,
@@ -53,23 +54,24 @@ async function command(file, args, cwd, signal, { env, input, limit = MiB, binar
   task.child.stdin?.end(input);
   try {
     const { stdout } = await task;
-    return binary ? stdout : decode(stdout);
+    return decode(stdout);
   } catch (err) {
     signal?.throwIfAborted();
     if (err.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') {
-      throw new Error('Output exceeds the ' + limit / MiB + ' MiB limit. Try a smaller change.');
+      const hint = args.includes('ls-tree') ? 'Select a smaller project scope.' : 'Try a smaller change.';
+      throw new Error('Output exceeds the ' + limit / MiB + ' MiB limit. ' + hint);
     }
     if (err.killed) throw new Error('Command stopped after 30 seconds.');
     if (err.code === 'ERR_ENCODING_INVALID_ENCODED_DATA')
       throw new Error('Git paths and text changes must use UTF-8.');
-    const detail = [err.stderr?.toString().trim(), !binary && err.stdout?.toString().trim()]
+    const detail = [err.stderr?.toString().trim(), err.stdout?.toString().trim()]
       .filter(Boolean)
       .join('\n');
-    throw new Error(detail ? detail.slice(-3500) : err.message);
+    throw Object.assign(new Error(detail ? detail.slice(-3500) : err.message), { code: err.code });
   }
 }
 
-function git(cwd, signal, index) {
+export function git(cwd, signal, index) {
   if (!gitPath) throw new Error('Install Git and restart Foundry to run a factory.');
   const env = index ? { ...gitEnv, GIT_INDEX_FILE: index } : gitEnv;
   return (args, options) =>
@@ -78,24 +80,7 @@ function git(cwd, signal, index) {
 
 function checkLimits(files, bytes) {
   if (files > maxFiles || bytes > maxBytes)
-    throw new Error('Choose a smaller project (10,000 files, 64 MiB maximum).');
-}
-
-function checkName(name) {
-  if (
-    name
-      .split('/')
-      .some(
-        (part) =>
-          !part ||
-          part === '.' ||
-          part === '..' ||
-          /^[.]git$/i.test(part) ||
-          /[<>:"\\|?*\x00-\x1f]|[ .]$/.test(part) ||
-          /^(con|prn|aux|nul|com\d|lpt\d)(?:\.|$)/i.test(part),
-      )
-  )
-    throw new Error('Unsupported project path: ' + name);
+    throw new Error('Choose a smaller project scope (50,000 files, 512 MiB maximum). Include only the required files and directories.');
 }
 
 export const workspaceLimits = { files: maxFiles, bytes: maxBytes, patch: maxPatch };
@@ -107,7 +92,8 @@ async function sourceRoot(source, signal) {
   if (/^[\\/]{2}/.test(root)) throw new Error('Select a local repository, not a network share.');
   const read = git(root, signal);
   const top = (await read(['rev-parse', '--show-toplevel'])).trim();
-  if (!top || path.relative(await realpath(top), root)) throw new Error('Select the root of the Git repository.');
+  if (!top || path.relative(await realpath(top), root))
+    throw new Error('Select the root of the Git repository. Use project scope to include a subdirectory.');
   return root;
 }
 
@@ -167,11 +153,13 @@ async function futurePath(dir) {
 
 // Transfer only the selected commit's blobs. No history, checkout hooks, working
 // tree changes, remotes, Git configuration or credentials are cloned.
-async function snapshot(root, revision, signal) {
+async function snapshot(root, revision, signal, scope) {
   const read = git(root, signal);
-  const listing = await read(['ls-tree', '-rlz', '--full-tree', revision], { limit: 4 * MiB });
+  const listing = await read(['--literal-pathspecs', 'ls-tree', '-rlz', '--full-tree', revision, '--', ...scope],
+    { limit: 16 * MiB });
   const paths = new Set();
   const ids = new Set();
+  const missing = new Set(scope);
   let bytes = 0,
     index = '';
   for (const row of listing.split('\0').filter(Boolean)) {
@@ -181,7 +169,11 @@ async function snapshot(root, revision, signal) {
         'Snapshots require regular files only. Links, submodules and missing blobs are unsupported.',
       );
     const [, mode, oid, size, name] = entry;
-    checkName(name);
+    checkProjectPath(name);
+    if (scope.length && !inScope(name, scope))
+      throw new Error('Use a trailing / to select a directory in project scope: ' + name);
+    for (const rule of missing)
+      if (rule.endsWith('/') ? name.startsWith(rule) : name === rule) missing.delete(rule);
     const key = name.toLowerCase();
     if (paths.has(key)) throw new Error('Project paths differ only by case: ' + name);
     paths.add(key);
@@ -190,17 +182,17 @@ async function snapshot(root, revision, signal) {
     ids.add(oid);
     index += mode + ' ' + oid + '\t' + name + '\0';
   }
-  const pack = await read(['pack-objects', '--stdout', '--quiet', '--window=0', '--no-reuse-delta'], {
-    input: Array.from(ids, (id) => id + '\n').join(''),
-    limit: maxBytes + 2 * MiB,
-    binary: true,
-  });
-  return { index, pack };
+  if (missing.size)
+    throw new Error('Project scope paths not found at this commit (case-sensitive; directories end in /): ' +
+      [...missing].join(', '));
+  return { index, ids };
 }
 
 /** Make a fresh, local run checkout. The supplied run directory belongs to Foundry. */
-export async function prepareWorkspace(runDir, source = '', signal, ref = 'HEAD', expectedRevision) {
+export async function prepareWorkspace(runDir, source = '', signal, ref = 'HEAD', expectedRevision, scope) {
   signal?.throwIfAborted();
+  const selected = normalizeScope(scope);
+  if (!source && selected.length) throw new Error('Project scope requires a local Git project.');
   if (!path.isAbsolute(runDir)) throw new Error('Run directory must be absolute.');
   const root = source ? await sourceRoot(source, signal) : null;
   if (root) requireOutsideSource(root, await futurePath(path.resolve(runDir)));
@@ -208,7 +200,7 @@ export async function prepareWorkspace(runDir, source = '', signal, ref = 'HEAD'
   if (expectedRevision !== undefined && expectedRevision !== null && expectedRevision !== revision)
     throw new Error('Source revision changed since preflight. Scan again or select the original commit.');
   const checkout = root ? await checkoutIdentity(root) : undefined;
-  const project = root ? await snapshot(root, revision, signal) : null;
+  const project = root ? await snapshot(root, revision, signal, selected) : null;
   const cwd = path.join(runDir, 'workspace');
   const repo = path.join(runDir, 'repository');
   await mkdir(runDir, { recursive: true });
@@ -219,7 +211,13 @@ export async function prepareWorkspace(runDir, source = '', signal, ref = 'HEAD'
   await run(['init', '--quiet', '--template=', '--object-format=' + format, '--separate-git-dir=' + repo]);
   await run(['config', 'core.autocrlf', 'false']);
   if (project) {
-    await run(['index-pack', '--stdin'], { input: project.pack });
+    // Git streams the selected objects and writes their index directly into
+    // this fresh repository. The pack is never buffered in the Node process.
+    if (project.ids.size)
+      await git(root, signal)([
+        '-c', 'core.bigFileThreshold=8m', 'pack-objects', '--quiet', '--window=0',
+        '--no-reuse-delta', '--compression=1', path.join(repo, 'objects', 'pack', 'pack'),
+      ], { input: [...project.ids].join('\n') + '\n' });
     await run(['update-index', '-z', '--index-info'], { input: project.index });
     await run(['checkout-index', '--all']);
   } else {
@@ -244,6 +242,8 @@ export async function prepareWorkspace(runDir, source = '', signal, ref = 'HEAD'
   const baseline = (await run(['rev-parse', 'HEAD'])).trim();
   await writeFile(path.join(runDir, 'baseline'), baseline, { flag: 'wx' });
   await writeFile(path.join(runDir, 'revision'), revision, { flag: 'wx' });
+  if (selected.length)
+    await writeFile(path.join(runDir, 'scope.json'), JSON.stringify(selected), { flag: 'wx' });
   return { cwd, revision, checkout };
 }
 
@@ -255,7 +255,7 @@ export async function inspectWorkspace(cwd, signal) {
       signal?.throwIfAborted();
       const file = path.join(dir, entry.name);
       if (dir === cwd && entry.name === '.git' && entry.isFile()) continue;
-      checkName(entry.name);
+      checkProjectPath(entry.name);
       if (entry.isDirectory()) {
         await visit(file);
       } else {
@@ -271,11 +271,32 @@ export async function inspectWorkspace(cwd, signal) {
   return { files, size };
 }
 
+async function recordedScope(dir, expected) {
+  let scope = [];
+  try {
+    scope = normalizeScope(JSON.parse(await readFile(path.join(dir, 'scope.json'), 'utf8')));
+    if (!scope.length) throw new Error('Invalid workspace scope record.');
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+  }
+  if (expected !== undefined && JSON.stringify(scope) !== JSON.stringify(normalizeScope(expected)))
+    throw new Error('The workspace scope does not match the run. Start a new run.');
+  return scope;
+}
+
+export function assertScopedPaths(paths, scope) {
+  for (const file of paths) {
+    if (!inScope(file, scope)) throw new Error('File outside project scope: ' + file);
+  }
+}
+
 // A private, short-lived index includes new, non-ignored files without touching
 // the agent's index, including when checks run concurrently with each other.
-async function withDiff(cwd, signal, action) {
-  await inspectWorkspace(cwd, signal);
+async function withDiff(cwd, signal, action, expectedScope) {
+  const { files } = await inspectWorkspace(cwd, signal);
   const dir = path.dirname(cwd);
+  const scope = await recordedScope(dir, expectedScope);
+  if (scope.length) assertScopedPaths(files, scope);
   const index = path.join(dir, 'index-' + randomUUID());
   const run = git(cwd, signal, index);
   const source = ['--git-dir=' + path.join(dir, 'repository'), '--work-tree=' + cwd];
@@ -287,22 +308,30 @@ async function withDiff(cwd, signal, action) {
   try {
     await run([...source, 'read-tree', base]);
     await run([...source, 'add', '--all', '--', '.']);
-    return await action(diff);
+    let paths;
+    const changed = async () =>
+      paths ??= (await diff('--name-only', '--no-renames', '-z')).split('\0').filter(Boolean);
+    // The working tree alone cannot account for deletions or rename sources.
+    if (scope.length) assertScopedPaths(await changed(), scope);
+    return await action(diff, changed);
   } finally {
     await rm(index, { force: true });
     await rm(index + '.lock', { force: true });
   }
 }
 
-export async function changedPaths(cwd, signal) {
+export async function changedPaths(cwd, signal, expectedScope) {
   // Include deletions and both sides of renames. A JS file renamed to .md
   // must never cause compilation and tests to be skipped.
-  const names = await withDiff(cwd, signal, (diff) => diff('--name-only', '--no-renames', '-z'));
-  return names.split('\0').filter(Boolean);
+  return withDiff(cwd, signal, (_, changed) => changed(), expectedScope);
 }
 
-export async function createPatch(cwd, signal) {
-  return withDiff(cwd, signal, (diff) => diff('--binary'));
+export async function createPatch(cwd, signal, expectedScope, onPaths) {
+  return withDiff(cwd, signal, async (diff, changed) => {
+    // Keep the review's path list and diff on the same frozen Git index.
+    if (onPaths) onPaths(await changed());
+    return diff('--binary');
+  }, expectedScope);
 }
 
 // The holdout is supplied over stdin, outside the writer's editable checkout.

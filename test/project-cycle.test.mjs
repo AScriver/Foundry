@@ -168,15 +168,21 @@ async function fixture(t) {
     const f = current(item);
     return loop.act({ ...f, action, factoryId: factory.id, revision: engine.config.revision, ...extras });
   }
-  async function execute(item) {
+  async function execute(item, fixNegative = false) {
     const qid = current(item).task.queuedId;
     assert.equal(queue.items.length, 1);
     assert.equal(queue.items[0].id, qid);
     assert.equal(queue.items[0].snapshot.factory.source, sourceA);
     assert.equal(queue.running, false);
     script = [
-      async (cwd) =>
-        writeFile(join(cwd, files[1]), (await readFile(join(cwd, files[1]), 'utf8')) + regressionTest),
+      async (cwd) => {
+        if (fixNegative) {
+          const original = await readFile(join(cwd, files[0]), 'utf8');
+          await writeFile(join(cwd, files[0]), original.replace('Math.ceil', 'count < 0 ? 0 : Math.ceil'));
+        }
+        const test = fixNegative ? "test('negative count',()=>assert.equal(bins(-5,4),0));\n" : regressionTest;
+        await writeFile(join(cwd, files[1]), (await readFile(join(cwd, files[1]), 'utf8')) + test);
+      },
     ];
     const { runId } = queue.command({ action: 'run', id: qid });
     assert.equal(engine.active.r.id, runId);
@@ -291,20 +297,77 @@ test('project feedback follows a specific repository, not the current source or 
   await c.act(item, 'close', { note: 'The new check covers partial bins across 20 boundary cases.' });
   c.open();
   assert.equal(c.current(item).status, 'closed');
+  assert(!c.current(item).resolution.integration);
+  await assert.rejects(c.act(item, 'inspectIntegration'), /approved commit is not in main/);
   git(a, 'merge', '--ff-only', branch);
+  const target = await c.act(item, 'inspectIntegration');
+  assert.deepEqual(target.guards, ['bins.test.mjs']);
+  await assert.rejects(c.act(item, 'verifyIntegration', { expectedRevision: target.revision, guard: files[1] }),
+    /No isolated assertion regression/);
+  assert.equal(c.current(item).status, 'closed');
+  await c.act(item, 'verifyIntegration', { expectedRevision: target.revision });
+  assert.equal(c.current(item).status, 'integrated');
+  assert.equal(c.current(item).resolution.integration.passed, 2);
+  assert.equal(c.current(item).resolution.integration.guard, null);
   const healthy = await c.work(a, 0);
   assert(!c.forRun(healthy).some((i) => i.id === item.id));
-  assert.equal(c.current(item).status, 'closed');
+  assert.equal(c.current(item).status, 'integrated');
   const recurrence = await c.work(a, 1);
   c.open();
   assert.equal(c.current(item).status, 'draft');
   assert(c.forRun(recurrence).some((i) => i.id === item.id));
-  assert.equal(c.current(item).history.at(-1).resolution.status, 'closed');
+  assert.equal(c.current(item).history.at(-1).resolution.status, 'integrated');
+  assert.equal(c.current(item).history.at(-1).resolution.integration.revision, target.revision);
   assert.equal(c.current(item).count, 2);
   assert.equal(c.queue.items.length, 0);
   t.diagnostic(
     'Approved feature, two identical-commit repositories, frozen queue after config swap, branch, restart, closure, clean run, later recurrence: all confirmed.',
   );
+});
+
+test('a reviewed guard must fail on the original code and pass on the exact integrated revision', async t => {
+  const c = await fixture(t);
+  const source = c.sourceA;
+  const first = await c.work(source, 1);
+  const [item] = c.forRun(first);
+  const prevention = { strategy: 'api', invariant: 'A negative count must never yield a negative bin count.' };
+  await c.act(item, 'queue', { prevention });
+  assert(c.queue.items[0].task.brief.includes(prevention.invariant));
+  const proof = await c.execute(item, true);
+  const branch = 'foundry/guard-negative';
+  await c.act(item, 'promote', { branch, runId: proof.id, patchId: proof.approval.patchId });
+  const original = git(source, 'rev-parse', 'main');
+  git(source, 'merge', '--ff-only', branch);
+  const inspected = await c.act(item, 'inspectIntegration');
+  const testPath = join(source, files[1]);
+  const reviewed = await readFile(testPath, 'utf8');
+  await writeFile(testPath, firstTests);
+  git(source, 'commit', '--quiet', '-am', 'Drop the regression test in a later change');
+  await assert.rejects(c.act(item, 'inspectIntegration'), /reverted/);
+  assert.equal(c.current(item).status, 'branch-ready');
+  await writeFile(testPath, reviewed);
+  git(source, 'commit', '--quiet', '-am', 'Restore the exact reviewed test');
+  await assert.rejects(c.act(item, 'verifyIntegration', { guard: files[1], expectedRevision: inspected.revision }),
+    /changed/);
+  const target = await c.act(item, 'inspectIntegration');
+  await assert.rejects(c.act(item, 'verifyIntegration', { guard: '../escape.test.mjs', expectedRevision: target.revision }),
+    /changed Node test/);
+  await c.act(item, 'verifyIntegration', { guard: files[1], expectedRevision: target.revision });
+  c.open();
+  const current = c.current(item);
+  assert.equal(current.status, 'verified');
+  assert.equal(current.resolution.integration.revision, target.revision);
+  assert.deepEqual(current.resolution.integration.guard, { path: files[1], reproduced: 1, passed: 2 });
+  assert.deepEqual(current.prevention, prevention);
+  assert.equal(git(source, 'status', '--porcelain'), '');
+  assert.equal(git(source, 'show', original + ':' + files[0]), firstSource.trim());
+  const recurring = await c.work(source, 1);
+  assert(c.forRun(recurring).some(i => i.id === item.id));
+  assert.equal(c.current(item).status, 'draft');
+  assert.deepEqual(c.current(item).history.at(-1).prevention, prevention);
+  assert.equal(c.current(item).history.at(-1).resolution.status, 'verified');
+  assert.notDeepEqual(c.current(item).prevention, prevention);
+  assert.equal(c.queue.items.length, 0);
 });
 
 test('queue approval pins the project revision; new commits before dispatch stop the run before writing', async (t) => {

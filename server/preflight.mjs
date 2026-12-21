@@ -2,7 +2,10 @@ import { existsSync } from 'node:fs';
 import { mkdtemp, open, readFile, realpath, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { allNodes, checks, programs } from '../shared/blueprint.mjs';
+import { allNodes, checks, programs, validateProjectOptions } from '../shared/blueprint.mjs';
+import { verificationPlan } from '../shared/verification.mjs';
+import { verifyProject } from './verification.mjs';
+import { runRuntime } from './runtime-checks.mjs';
 import { isSelfProject } from './self-project.mjs';
 import {
   inspectWorkspace,
@@ -161,16 +164,18 @@ function wrongStack(argv, has) {
   return false;
 }
 
-function checkProfile(nodes, report, detected, source) {
+function checkProfile(nodes, report, detected, source, verification) {
   const { js, node, command, has } = detected;
   const applicable = (n) => n.checks.filter((id) => id !== 'command' || !wrongStack(n.argv, has));
   const selected = new Set(nodes.flatMap(applicable));
   const recommended = ['changes'];
   if (js) recommended.push('syntax');
-  if (node) recommended.push('tests');
-  if (command) recommended.push('command');
+  // Host restore happens in a different copy. Do not add a duplicate Node suite
+  // to the read-only checkout, or confuse solution inventory with .NET tests.
+  if (node && verification?.kind !== 'node') recommended.push('tests');
+  if (command && command[0] !== verification?.kind) recommended.push('command');
   if (!source) recommended.push('scenario');
-  report.suggested = { checks: recommended, argv: command };
+  report.suggested = { checks: recommended, argv: recommended.includes('command') ? command : undefined };
   const incompatible = new Set();
   function block(id, message) {
     incompatible.add(id);
@@ -257,14 +262,25 @@ export async function preflightWorkspace(cwd, factory, signal) {
     graph.some((n) => n.type === 'output' && n.patch)
   )
     report.warnings.push('No verification node. Add a check to validate the work before delivery.');
-  checkProfile(nodes, report, detected, factory.source);
+  checkProfile(nodes, report, detected, factory.source, factory.verification);
   if (stacks.includes('Python') && detected.command?.[0] !== 'python')
     report.warnings.push('No Python tests detected. Add a project command when a test suite is available.');
-  if (stacks.includes('.NET'))
+  const verification = factory.verification;
+  report.scope = factory.scope || [];
+  if (verification) {
+    const required = [verification.project, verification.tests].filter(Boolean);
+    for (const target of required)
+      if (!files.includes(target)) report.errors.push('Selected project file is missing from this snapshot: ' + target);
+    runtimes.add(verification.kind);
+    report.baselineChecks.push({ node: 'Trusted project verification', check: 'profile',
+      plan: verificationPlan(verification) });
+  }
+  if (stacks.includes('.NET') && verification?.kind !== 'dotnet')
     report.warnings.push(
       'No restore or build runs automatically. .NET test/build usually needs writable bin and obj directories.',
     );
-  if (detected.command?.[0] === 'dotnet')
+  if (detected.command?.[0] === 'dotnet' && (verification?.kind !== 'dotnet' ||
+      nodes.some(n => n.checks.includes('command') && n.argv?.[1] === 'sln')))
     report.warnings.push(
       'The solution list checks project structure only. It does not compile or execute tests.',
     );
@@ -301,7 +317,8 @@ export async function preflightWorkspace(cwd, factory, signal) {
   report.tools = [...runtimes].map(tool);
   for (const runtime of report.tools) {
     if (runtime.available) continue;
-    const required = nodes.some((n) => n.checks.includes('command') && n.argv?.[0] === runtime.name);
+    const required = runtime.name === verification?.kind ||
+      nodes.some((n) => n.checks.includes('command') && n.argv?.[0] === runtime.name);
     (required ? report.errors : report.warnings).push(runtime.name + ' not found on the server’s PATH.');
   }
   signal?.throwIfAborted();
@@ -309,13 +326,24 @@ export async function preflightWorkspace(cwd, factory, signal) {
   return report;
 }
 
-async function runBaseline(cwd, report, signal) {
+async function runBaseline(cwd, report, signal, profile, trustHost) {
   const { baseline, baselineChecks } = report;
   baseline.status = 'skipped';
   if (!report.ok || !baselineChecks.length) return;
+  if (profile && trustHost !== true)
+    throw new Error('Review the project commands and confirm trusted host verification.');
   for (const item of baselineChecks) {
     signal?.throwIfAborted();
     try {
+      if (item.check === 'profile') {
+        const verified = await verifyProject(cwd, profile, signal, {
+          runtime: profile.runtime ? (dir, env, s) => runRuntime(dir, env, s, profile, {}) : undefined
+        });
+        if (!verified.ok || !(verified.tests > 0)) throw new Error('No passing project tests.');
+        baseline.projectVerification = { ...verified, passed: true, sourceRevision: report.revision };
+        baseline.results.push({ ...item, ok: true, output: verified.output, tests: verified.tests });
+        continue;
+      }
       const output = await runCheck(cwd, item.check, signal, item.argv);
       baseline.results.push({ ...item, ok: true, output });
     } catch (error) {
@@ -331,11 +359,14 @@ async function runBaseline(cwd, report, signal) {
 }
 
 /** Scan a disposable checkout, never a developer's working tree. */
-export async function preflight(factory, { baseline = false, signal, expectedRevision, installation, runRoot } = {}) {
+export async function preflight(factory, { baseline = false, signal, expectedRevision, installation, runRoot, trustHost = false } = {}) {
   signal?.throwIfAborted();
   const root = await realpath(tmpdir());
   let dir;
   try {
+    validateProjectOptions(factory);
+    if (factory.verification && baseline && !expectedRevision)
+      throw new Error('Scan and confirm the source revision before running a trusted baseline.');
     if (factory.source) {
       if (!path.isAbsolute(factory.source) || /^[\\/]{2}/.test(factory.source))
         throw new Error('Use an absolute local Git repository path.');
@@ -346,9 +377,9 @@ export async function preflight(factory, { baseline = false, signal, expectedRev
     if (factory.fullVerification && !await isSelfProject({ installation, source: factory.source }))
       throw new Error('Full verification requires a linked worktree of this Foundry installation.');
     dir = await mkdtemp(path.join(root, 'foundry-preflight-'));
-    const { cwd } = await prepareWorkspace(dir, factory.source, signal, factory.ref, expectedRevision);
+    const { cwd } = await prepareWorkspace(dir, factory.source, signal, factory.ref, expectedRevision, factory.scope);
     const report = await preflightWorkspace(cwd, factory, signal);
-    if (baseline === true) await runBaseline(cwd, report, signal);
+    if (baseline === true) await runBaseline(cwd, report, signal, factory.verification, trustHost);
     return report;
   } catch (error) {
     signal?.throwIfAborted();

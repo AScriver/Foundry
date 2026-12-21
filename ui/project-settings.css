@@ -1,0 +1,35 @@
+.project-settings {
+  background: #16171c;
+  border: 1px solid #383b45;
+  border-radius: 10px;
+  min-width: 0;
+}
+.project-settings > details { margin: 0; padding: 0; border: 0; background: none; }
+.project-settings > details + details { border-top: 1px solid #30323c; }
+.project-settings > details > summary {
+  display: flex; align-items: center; gap: 9px;
+  padding: 12px 14px; font-size: 13px; color: var(--light);
+  cursor: pointer; font-weight: 600;
+}
+.project-settings summary svg { color:#a4b5d0; }
+.project-settings summary span {
+  margin-left: auto; font-size: 11px; color: #a5adbc; font-weight: 500; text-align: right;
+}
+.project-settings > details > summary::after {
+  content: ''; border-right: 1.5px solid; border-bottom: 1.5px solid;
+  width: 6px; height: 6px; transform: rotate(45deg); margin: -3px 2px 0;
+}
+.project-settings > details[open] > summary::after { transform: rotate(225deg); margin-top: 4px; }
+.project-settings > details[open] > summary svg { color:#ff9257; }
+.project-options, .project-guard {
+  display: grid; grid-template-columns: minmax(0,1fr); gap: 12px;
+}
+.project-options { padding: 4px 14px 15px; }
+.project-options > button { justify-self: start; }
+.project-options small { line-height: 1.5; overflow-wrap: anywhere; }
+.project-options textarea { font: 12px/1.6 'IBM Plex Mono', monospace; }
+.project-guard { border-block-start: 1px solid #30323c; padding-block-start: 12px; }
+.project-hint { display: grid; gap: 8px; grid-template-columns: minmax(0,1fr) auto; align-items:end; }
+.project-evidence { display: grid; gap: 8px; min-width:0; overflow-wrap:anywhere; }
+.project-evidence img { width:100%; border-radius: 6px; }
+.project-evidence > code { white-space: pre-wrap; word-break: break-word; }

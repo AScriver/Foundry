@@ -178,7 +178,8 @@ export function summarizeRun(r) {
     r.mode === 'live' && r.sourceRevision && r.brief && typeof r.criteria === 'string'
       ? process
           .getBuiltinModule('node:crypto')
-          .hash('sha256', JSON.stringify([r.brief, r.criteria, r.factory.source || '', r.sourceRevision]))
+          .hash('sha256', JSON.stringify([r.brief, r.criteria, r.factory.source || '', r.sourceRevision,
+            ...(r.factory.scope?.length ? [[...r.factory.scope].sort()] : [])]))
       : null;
   return {
     id: r.id,

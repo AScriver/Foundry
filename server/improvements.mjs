@@ -3,14 +3,19 @@ import { existsSync, readFileSync } from 'node:fs';
 import { writeState } from './state-file.mjs';
 import { join } from 'node:path';
 import { byId, ensure, validText } from '../shared/blueprint.mjs';
+import { preventionFor, preventionInstruction } from '../shared/prevention.mjs';
+import { normalizeScope } from '../shared/scope.mjs';
 import { edgesFor } from '../shared/graph.mjs';
 import { summarizeRun } from '../shared/metrics.mjs';
 import { improvementSignals } from './signals.mjs';
-import { evaluateImprovement } from './improvement-evidence.mjs';
+import { baselinePasses, evaluateImprovement, testRunner } from './improvement-evidence.mjs';
+import { inspectIntegration, proveGuard, targetBranch } from './prevention.mjs';
 import { StaleCandidateError } from './delivery.mjs';
 import { isSelfProject } from './self-project.mjs';
 import { preflight } from './preflight.mjs';
-import { checkoutIdentity } from './workspace.mjs';
+import { checkoutIdentity, resolveSource } from './workspace.mjs';
+
+const sameScope = (a, b) => JSON.stringify(normalizeScope(a)) === JSON.stringify(normalizeScope(b));
 
 function checkTarget(factory, agents, project) {
   ensure(
@@ -58,15 +63,16 @@ function checkTarget(factory, agents, project) {
           passed.add('review');
         if (node.type === 'check') {
           if (node.checks.includes('changes')) passed.add('changes');
-          if (node.checks.some((c) => ['tests', 'command'].includes(c))) passed.add('tests');
+          if (node.checks.includes('tests') || (node.checks.includes('command') && (!project || testRunner(node.argv))))
+            passed.add('tests');
         }
       }
       if (node.type === 'gate') {
         ensure(index > lastWrite && required.has('write'), 'Require an approval gate after implementation.');
         ensure(required.has('review'), 'Require a blocking read-only reviewer on every approval route.');
         ensure(
-          required.has('changes') && required.has('tests'),
-          'Require patch integrity and project tests on every approval route.',
+          required.has('changes') && (required.has('tests') || (project && factory.verification)),
+          'Require patch integrity and project tests on every approval route. Inventory and build commands alone do not verify behavior.',
         );
         passed.add('approval');
       }
@@ -94,6 +100,7 @@ export class Improvements {
     this.items = existsSync(this.file) ? JSON.parse(readFileSync(this.file, 'utf8')) : [];
     // Before project improvements every authorizable task was self maintenance.
     for (const item of this.items) {
+      if (item.scope === 'project') item.prevention ??= preventionFor(item.kind);
       if (item.scope) continue;
       const evidence = engine.history.find((r) => item.evidence.some((e) => e.id === r.id));
       item.scope = !item.task && evidence && !engine.get(evidence.id).factory.source ? 'sample' : 'self';
@@ -135,7 +142,8 @@ export class Improvements {
             i.kind === signal.kind &&
             i.factoryId === factoryId &&
             i.scope === scope &&
-            (!project || (i.source === source && i.ref === ref && i.checkout === run.checkout)),
+            (!project || (i.source === source && i.ref === ref && i.checkout === run.checkout &&
+              sameScope(i.gitScope, run.factory.scope))),
         );
         if (!item) {
           const { evidence, ...draft } = signal;
@@ -145,7 +153,7 @@ export class Improvements {
             factoryId,
             factoryName: run.factory.name,
             scope,
-            ...(project ? { source, ref, checkout: run.checkout } : {}),
+            ...(project ? { source, ref, checkout: run.checkout, gitScope: normalizeScope(run.factory.scope) } : {}),
             evidence: [],
             history: [],
             version: 0,
@@ -176,7 +184,7 @@ export class Improvements {
           item.history.push({
             resolution: item.resolution,
             task: item.task,
-            ...(project ? { brief: item.brief, criteria: item.criteria } : {}),
+            ...(project ? { brief: item.brief, criteria: item.criteria, prevention: item.prevention } : {}),
           });
           if (project) {
             // A repeated symptom is not proof of the same defect. Never
@@ -184,6 +192,7 @@ export class Improvements {
             item.title = signal.title;
             item.brief = signal.brief;
             item.criteria = signal.criteria;
+            item.prevention = signal.prevention;
           }
           delete item.resolution;
           delete item.task;
@@ -245,6 +254,8 @@ export class Improvements {
       (project &&
         (task.scope !== 'project' ||
           run.factory.ref !== task.ref ||
+          !sameScope(task.gitScope, run.factory.scope) ||
+          JSON.stringify(task.verification) !== JSON.stringify(run.factory.verification) ||
           (task.checkout && run.checkout !== task.checkout)))
     )
       blockers.push('Candidate does not match the frozen task and source revision.');
@@ -294,7 +305,7 @@ export class Improvements {
     };
   }
 
-  async enqueue(item, { factoryId, brief, criteria, revision }, update) {
+  async enqueue(item, { factoryId, brief, criteria, revision, prevention, trustHost, expectedRevision }, update) {
     const config = this.engine.config;
     ensure(!this.queue.running, 'Pause the queue first.');
     ensure(revision === config.revision, 'Configuration changed. Reload Foundry.');
@@ -303,17 +314,30 @@ export class Improvements {
     ensure(item.scope !== 'sample', 'Sample findings are for practice. Choose a Git project for delivery.');
     checkTarget(factory, config.agents, project);
     await this.checkSource(item, factory);
+    if (factory.verification)
+      ensure(trustHost === true && /^[a-f0-9]{40,64}$/.test(expectedRevision),
+        'Review the exact source revision and authorize running its profile on this computer.');
+    const branch = project && item.checkout ? await targetBranch(factory) : null;
     const report = await this.inspect(factory, {
       installation: this.installation,
       runRoot: join(this.engine.root, 'runs'),
       baseline: true,
+      trustHost: trustHost === true,
+      expectedRevision,
     });
     ensure(
       report.ok && report.baseline?.status === 'passed' && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(report.revision),
       report.errors?.join(' ') || 'A passing baseline on a Git revision is required.',
     );
+    if (project) {
+      ensure(baselinePasses(report.baseline, factory, report.revision) > 0,
+        'The baseline needs passing project tests. Check the test command, selected files and test count.');
+      if (item.checkout)
+        ensure(await targetBranch(factory) === branch, 'Target branch changed during baseline. Review it again.');
+    }
     const entry = await this.queue.prepare(
-      { factoryId, brief, criteria, revision, mode: 'live', sourceRevision: report.revision },
+      { factoryId, brief: project ? brief + '\n\n' + preventionInstruction(prevention) : brief,
+        criteria, revision, mode: 'live', sourceRevision: report.revision },
       config,
       report.baseline,
     );
@@ -329,6 +353,7 @@ export class Improvements {
     update({
       brief,
       criteria,
+      ...(project ? { prevention } : {}),
       history: item.task
         ? [...item.history, { task: item.task, runId: state.runId, runIds: state.runIds }]
         : item.history,
@@ -339,7 +364,10 @@ export class Improvements {
         revision,
         source: factory.source,
         sourceRevision: report.revision,
-        ...(project ? { scope: 'project', ref: factory.ref, checkout: item.checkout } : {}),
+        ...(project ? {
+          scope: 'project', ref: factory.ref, checkout: item.checkout, gitScope: normalizeScope(factory.scope),
+          targetBranch: branch, verification: factory.verification,
+        } : {}),
       },
     });
     try {
@@ -354,8 +382,9 @@ export class Improvements {
     const project = item.scope === 'project';
     if (project)
       ensure(
-        item.source === target.source && item.ref === target.ref,
-        'Select the original project repository and ref. Do not redirect an improvement.',
+        item.source === target.source && item.ref === target.ref &&
+          sameScope(item.gitScope, target.scope === 'project' ? target.gitScope : target.scope),
+        'Select the original project repository, ref and snapshot scope. Do not redirect an improvement.',
       );
     if (project && item.checkout)
       ensure(
@@ -367,6 +396,56 @@ export class Improvements {
       project ? self === false : self === true,
       project ? 'Foundry worktrees require the self-maintenance workflow.' : 'Select a local Foundry worktree.',
     );
+  }
+
+  async verifyIntegration(item, data, update) {
+    ensure(item.scope === 'project' && item.task && (!item.resolution || item.resolution.status === 'closed'),
+      'Choose a delivered project improvement.');
+    const candidate = this.candidate(item.task, true);
+    ensure(candidate.status === 'branch-ready' &&
+      candidate.runId === data.runId && candidate.patchId === data.patchId,
+      'An unchanged, approved local delivery is required.');
+    await this.checkSource(item, item.task);
+    const target = await inspectIntegration(item.task, candidate.receipt);
+    const frozen = this.engine.get(candidate.runId).factory;
+    if (data.action === 'inspectIntegration') {
+      return {
+        ...target,
+        commands: frozen.layers.flatMap(l => l.nodes)
+          .filter(n => n.type === 'check' && n.checks.includes('command')).map(n => n.argv),
+      };
+    }
+    ensure(data.expectedRevision === target.revision, 'Integration target changed. Inspect the current commit.');
+    if (data.guard) ensure(target.guards.includes(data.guard), 'Choose a changed Node test from the reviewed patch.');
+    if (frozen.verification) ensure(data.trustHost === true, 'Review the profile and authorize host execution.');
+    const report = await this.inspect({ ...frozen, ref: item.task.targetBranch }, {
+      installation: this.installation,
+      runRoot: join(this.engine.root, 'runs'),
+      baseline: true,
+      trustHost: data.trustHost === true,
+      expectedRevision: target.revision,
+    });
+    const passed = baselinePasses(report.baseline, frozen, target.revision);
+    ensure(report.ok && report.revision === target.revision && passed > 0,
+      'No passing behavioral suite confirmed on the integrated revision. ' + (report.errors?.join(' ') || 'Check the test output.'));
+    const guard = data.guard ? await proveGuard(item.task, target, data.guard, candidate.receipt.commit) : null;
+    await this.checkSource(item, item.task);
+    ensure(await resolveSource(item.task.source, item.task.targetBranch) === target.revision,
+      'Target moved during verification. Inspect again.');
+    const fresh = this.candidate(item.task, true);
+    ensure(fresh.status === 'branch-ready' && fresh.runId === candidate.runId &&
+      fresh.patchId === candidate.patchId && fresh.receipt.commit === candidate.receipt.commit,
+      'Delivery changed during verification. Inspect again.');
+    update({
+      resolution: {
+        status: guard ? 'verified' : 'integrated',
+        time: new Date().toISOString(),
+        note: item.resolution?.note,
+        runId: candidate.runId, receipt: candidate.receipt,
+        integration: { branch: target.branch, revision: target.revision, files: target.files, passed, guard },
+      },
+    });
+    return this.list();
   }
 
   async act(data) {
@@ -383,6 +462,8 @@ export class Improvements {
         this.save(this.items.map((i) => (i === current ? { ...i, ...changes, version: i.version + 1 } : i)));
       };
       const { action, brief, criteria, note } = data;
+      if (action === 'inspectIntegration' || action === 'verifyIntegration')
+        return await this.verifyIntegration(item, data, update);
       if (action === 'promote') {
         ensure(state.status === 'eligible', state.blockers?.join(' ') || 'No eligible candidate.');
         ensure(
@@ -440,10 +521,16 @@ export class Improvements {
         } else {
           validText(brief, 'Task brief', 12000);
           validText(criteria, 'Acceptance criteria', 8000);
-          if (action === 'save') update({ brief, criteria });
+          let plan = {};
+          if (item.scope === 'project') {
+            const prevention = data.prevention ?? item.prevention;
+            preventionInstruction(prevention);
+            plan = { prevention: { strategy: prevention.strategy, invariant: prevention.invariant.trim() } };
+          }
+          if (action === 'save') update({ brief, criteria, ...plan });
           else {
             ensure(action === 'queue', 'Unknown improvement action.');
-            await this.enqueue(item, data, update);
+            await this.enqueue(item, { ...data, ...plan }, update);
           }
         }
       }

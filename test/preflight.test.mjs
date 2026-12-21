@@ -298,6 +298,11 @@ test('a .NET solution can opt into a read-only inventory, not a build', async (t
   assert.deepEqual(scan.stacks, ['.NET']);
   assert.deepEqual(scan.updates[0].argv, ['dotnet', 'sln', './Inventory.sln', 'list']);
   assert.match(scan.warnings.join(), /does not compile/);
+  const trusted = await preflight({ ...factory, requireApproval: true,
+    verification: { kind: 'dotnet', project: 'Inventory.csproj', tests: 'Inventory.csproj', restore: true, build: true } });
+  assert.deepEqual(trusted.suggested.checks, ['changes']);
+  assert.equal(trusted.baselineChecks[0].check, 'profile');
+  assert.equal(trusted.baseline.projectVerification, undefined);
   if (process.platform !== 'win32' || process.env.FOUNDRY_TEST_SANDBOX !== '1') return;
   Object.assign(suite(factory), scan.updates[0]);
   const inventory = await preflight(factory, { baseline: true, expectedRevision: scan.revision });

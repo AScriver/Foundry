@@ -5,8 +5,9 @@ import { writeState } from './state-file.mjs';
 import { rm } from 'node:fs/promises';
 import { join, isAbsolute, delimiter } from 'node:path';
 import { promisify } from 'node:util';
-import { allNodes, byId, ensure, validText, verifiedPatch } from '../shared/blueprint.mjs';
-import { createPatch, resolveSource } from './workspace.mjs';
+import { allNodes, byId, ensure, validText, verifiedPatch, verifiedProject } from '../shared/blueprint.mjs';
+import { assertScopedPaths, createPatch, git as localGit, resolveSource } from './workspace.mjs';
+import { normalizeScope } from '../shared/scope.mjs';
 const execute = promisify(execFile);
 const binary = (name) =>
   (process.env.PATH || '')
@@ -115,6 +116,22 @@ export async function readIssue(url, run = command) {
 }
 export class StaleCandidateError extends Error {}
 
+// Verify Git's *actual* full-tree result, independent of the mutable workspace
+// and its partial index. Deletions and both sides of renames must be in scope.
+async function checkTree(source, revision, tree, scope) {
+  if (!scope.length) return;
+  const delta = await localGit(source)([
+    'diff-tree', '--no-commit-id', '-r', '--no-renames', '--ignore-submodules=none', '--raw', '-z', revision, tree, '--',
+  ], { limit: 8 * 1024 * 1024 });
+  const rows = delta.split('\0');
+  ensure(rows.pop() === '' && rows.length > 0 && rows.length % 2 === 0, 'Invalid project scope changes.');
+  for (let i = 0; i < rows.length; i += 2) {
+    ensure(/^:(?:100644|100755|000000) (?:100644|100755|000000) /.test(rows[i]),
+      'Scoped delivery requires regular files.');
+    assertScopedPaths([rows[i + 1]], scope);
+  }
+}
+
 async function branchTip(source, branch) {
   validBranch(branch);
   const ref = 'refs/heads/' + branch;
@@ -167,6 +184,7 @@ export class Delivery {
     try {
       const r = this.engine.get(id),
         source = r.factory.source;
+      const scope = normalizeScope(r.factory.scope);
       ensure(
         r.mode === 'live' && r.status === 'completed' && source,
         'Delivery needs a completed live run from a Git project.',
@@ -195,6 +213,9 @@ export class Delivery {
       if (r.factory.fullVerification)
         ensure(verifiedPatch(result?.verification, fingerprint, r.sourceRevision),
           'Delivery requires passing full verification for this patch.');
+      if (r.factory.verification)
+        ensure(verifiedProject(result?.projectVerification, r.factory.verification, fingerprint, r.sourceRevision),
+          'Delivery requires passing project verification for this patch and source revision.');
       ensure(
         r.approval.action === 'approve' &&
           r.approval.nodeId === finalGate &&
@@ -235,7 +256,7 @@ export class Delivery {
           .catch(() => { throw new StaleCandidateError('Cannot verify the selected source revision.'); });
         if (revision !== r.sourceRevision)
           throw new StaleCandidateError('The selected source moved. Start a new run instead of applying to an unknown base.');
-        const currentPatch = await this.workspace.createPatch(r.workspace)
+        const currentPatch = await this.workspace.createPatch(r.workspace, undefined, scope)
           .catch(() => { throw new StaleCandidateError('Cannot verify the reviewed working copy.'); });
         if (currentPatch !== patch)
           throw new StaleCandidateError('The reviewed working copy no longer matches the patch.');
@@ -246,6 +267,7 @@ export class Delivery {
           await gitAt(source, ['apply', '--cached', '--check', '-'], { ...settings, stdin: patch });
           await gitAt(source, ['apply', '--cached', '-'], { ...settings, stdin: patch });
           const tree = await gitAt(source, ['write-tree'], settings);
+          await checkTree(source, r.sourceRevision, tree, scope);
           const commit = await gitAt(
             source,
             [
@@ -284,6 +306,7 @@ export class Delivery {
       ensure(repository === repo, 'Origin changed. Review the destination again.');
       ensure(gh, 'Install GitHub CLI to use pull requests.');
       if (action === 'pr') {
+        await checkTree(source, r.sourceRevision, receipt.commit, scope);
         validBranch(base);
         validText(title, 'Title', 190);
         validText(body, 'Description', 8000, false);

@@ -87,3 +87,16 @@ test('project review correction is actionable without exposing reviewer text, ta
   delete r.results.w.previous;
   assert.deepEqual(improvementSignals(r), []);
 });
+
+test('failed assertions select a prevention strategy without copying the operator’s data', () => {
+  const r = fixture();
+  r.factory.source = 'private path';
+  const node = r.factory.layers[0].nodes[0];
+  node.type = 'scenario';
+  for (const [operator, strategy] of [['jsonEquals', 'api'], ['protected', 'static'], ['includes', 'architecture']]) {
+    node.assertions = [{ operator, path: 'private path', value: 'private literal', pointer: '/private' }];
+    const [finding] = improvementSignals(r);
+    assert.equal(finding.prevention.strategy, strategy);
+    assert.doesNotMatch(JSON.stringify(finding), /private/);
+  }
+});

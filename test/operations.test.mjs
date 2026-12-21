@@ -229,3 +229,52 @@ test('an unchanged baseline failure blocks without paying for a repair', async (
   assert.equal(writes, 1);
   assert.equal(job.r.repairs, 0);
 });
+
+test('live comparisons bind each trusted baseline to its saved factory and commit before appending either task', async t => {
+  const { Baselines } = await import('../server/baselines.mjs');
+  const { setWorkspace } = await import('../shared/blueprint.mjs');
+  const revision = 'a'.repeat(40);
+  let head = revision;
+  const { engine, ops, task } = await fixture(t, async () => head);
+  const source = join(engine.root, 'project');
+  const start = setWorkspace(engine.config.factories[0], source, 'main');
+  start.requireApproval = true;
+  const saved = (factory) => ops.saveConfig({ ...engine.config, factories: [factory] }).revision;
+  const normal = saved(start);
+  const left = { ...start, verification: { kind: 'node', project: 'package.json', restore: false, build: false } };
+  const right = { ...left, verification: { ...left.verification, build: true } };
+  const leftVersion = saved(left);
+  const rightVersion = saved(right);
+  saved(start); // A new, unprofiled draft must not replace either frozen snapshot.
+  const registry = new Baselines();
+  const record = (factory, tests, status = 'passed') => registry.remember(factory, {
+    revision,
+    baseline: {
+      status,
+      results: [{ check: 'profile', ok: status === 'passed', tests }],
+      projectVerification: { passed: true, tests, skipped: 0, built: factory.verification.build, sourceRevision: revision },
+    },
+  });
+  const ids = [record(left, 2), record(right, 4)];
+  const resolve = proof => registry.resolve(proof);
+  const payload = { ...task, revisions: [leftVersion, rightVersion], mode: 'live' };
+  const submit = baselineIds => ops.pair({ ...payload, baselineIds }, resolve);
+  await assert.rejects(submit(undefined), /separate trusted baseline/);
+  await assert.rejects(submit([ids[0], 'unregistered']), /expired or not found/);
+  await assert.rejects(submit([ids[0], ids[0]]), /separate trusted baseline/);
+  await assert.rejects(submit([...ids].reverse()), /Factory or checks changed/);
+  await assert.rejects(submit([ids[0], record(right, 4, 'failed')]), /trusted project baseline/);
+  head = 'b'.repeat(40);
+  await assert.rejects(submit(ids), /Source revision does not match/);
+  assert.equal(ops.items.length, 0);
+  head = revision;
+  await submit(ids);
+  assert.deepEqual(ops.items.map(i => i.baseline.projectVerification.tests), [2, 4]);
+  assert.equal(ops.running, false);
+  await ops.pair({ ...payload, mode: 'preview' });
+  await ops.pair({
+    ...payload, brief: 'Mixed pair', revisions: [normal, rightVersion], baselineIds: [null, ids[1]],
+  }, resolve);
+  assert.deepEqual(ops.items.slice(2).map(i => i.baseline?.projectVerification.tests), [undefined, undefined, undefined, 4]);
+  assert.equal(engine.active, null);
+});

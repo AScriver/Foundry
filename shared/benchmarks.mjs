@@ -57,11 +57,13 @@ export function benchmarkPair(item, factoryId, snapshots, mode) {
     const nodes = allNodes(factory);
     const roles = agents.filter((a) => nodes.some((node) => node.agentId === a.id));
     const commands = nodes.filter((n) => n.checks?.includes('command')).map((n) => n.argv);
-    return { factory, roles, commands, nodes: nodes.length };
+    const needsBaseline = mode === 'live' && !!factory.verification;
+    return { factory, roles, commands, nodes: nodes.length, needsBaseline };
   });
   ensure(
-    sides[0].factory.source === sides[1].factory.source,
-    'Both versions must use the same source project.',
+    sides[0].factory.source === sides[1].factory.source &&
+      JSON.stringify([...(sides[0].factory.scope || [])].sort()) === JSON.stringify([...(sides[1].factory.scope || [])].sort()),
+    'Both versions must use the same source project and snapshot scope.',
   );
   const signature = ({ factory, roles }) => JSON.stringify([factory, roles]);
   return {

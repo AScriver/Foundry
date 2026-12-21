@@ -1,0 +1,52 @@
+.runtime-fields,
+.runtime-block {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 14px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.runtime-fields {
+  border-top: 1px solid var(--border);
+  padding-top: 14px;
+  container-type: inline-size;
+}
+.runtime-block {
+  padding: 12px;
+  gap: 10px;
+  background: #ffffff03;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+}
+.runtime-block > b {
+  font-size: 13px;
+}
+.runtime-request,
+.runtime-param {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 90px minmax(0, 1fr) auto;
+  align-items: end;
+  gap: 9px;
+}
+.runtime-param {
+  grid-template-columns: minmax(0, 1fr) 130px;
+}
+.runtime-fields .runtime-add {
+  height: 30px;
+  font-size: 12px;
+  justify-self: start;
+}
+@container (max-width: 455px) {
+  .runtime-request {
+    grid-template-columns: minmax(0, 1fr) 92px;
+  }
+  .runtime-request button {
+    justify-self: end;
+  }
+}
+@container (max-width: 320px) {
+  .runtime-fields .runtime-param,
+  .runtime-fields .cols {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

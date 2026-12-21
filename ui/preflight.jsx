@@ -22,6 +22,7 @@ export function Preflight({ factory, onApply, onResult, applyLabel = 'Use sugges
   const signature = JSON.stringify([
     factory.source,
     factory.ref,
+    factory.scope, factory.guards, factory.verification,
     allNodes(factory)
       .filter((n) => n.type === 'check')
       .map((n) => [n.id, n.name, n.checks, n.argv]),
@@ -37,6 +38,12 @@ export function Preflight({ factory, onApply, onResult, applyLabel = 'Use sugges
   }, [signature]);
 
   async function scan(baseline) {
+    const trustHost = baseline && !!factory.verification;
+    if (trustHost && !window.confirm(
+      'Trust the selected project and run the displayed steps on this computer? This is not a sandbox.\n' +
+      factory.source + '\nCommit ' + report.revision + '\n' +
+      report.baselineChecks.flatMap(item => item.plan || []).join('\n')
+    )) return;
     const id = ++serial.current;
     setBusy(baseline ? 'baseline' : 'scan');
     setError('');
@@ -45,6 +52,7 @@ export function Preflight({ factory, onApply, onResult, applyLabel = 'Use sugges
       const next = await api('preflight', {
         factory,
         baseline,
+        trustHost,
         expectedRevision: baseline ? report.revision : undefined,
       });
       if (id !== serial.current) return;
@@ -146,11 +154,12 @@ export function Preflight({ factory, onApply, onResult, applyLabel = 'Use sugges
                 ))}
               </div>
               <p>
-                Tools are checked by path, not executed. No installs. Limit:{' '}
+                The scan checks tool paths only. Limit:{' '}
                 {report.limits.files.toLocaleString()} files, {bytes(report.limits.bytes)} total,{' '}
                 {bytes(report.limits.patch)} patch. No links or submodules.
               </p>
               <code>{report.revision}</code>
+              {!!report.scope?.length && <pre>{report.scope.join('\n')}</pre>}
             </details>
           )}
           {report.baseline.results.length > 0 && (
@@ -171,12 +180,13 @@ export function Preflight({ factory, onApply, onResult, applyLabel = 'Use sugges
           {report.ok && report.baselineChecks.length > 0 && (
             <div className="pf-baseline">
               <p>
-                Optional: execute these checks on the original snapshot, without agents. Use trusted code
-                only.
+                {factory.verification
+                  ? 'Required for live work. Project verification executes trusted code on the host in a disposable copy, outside the sandbox.'
+                  : 'Optional: run checks on the unchanged snapshot without agents. Use trusted code only.'}
               </p>
-              {report.baselineChecks.map((item, i) => (
-                <code key={i}>{item.argv ? commandLine(item.argv) : 'node --test (restricted)'}</code>
-              ))}
+              {report.baselineChecks.flatMap(item => item.plan ||
+                [item.argv ? commandLine(item.argv) : 'node --test (restricted)'])
+                .map((line,i) => <code key={i}>{line}</code>)}
               <button type="button" disabled={!!busy} onClick={() => scan(true)}>
                 {busy === 'baseline' ? <Loader className="spin" /> : <Terminal />}
                 {busy === 'baseline' ? 'Running checks…' : 'Run baseline'}

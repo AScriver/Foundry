@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { defaultConfig } from '../shared/blueprint.mjs';
+import { defaultConfig, setWorkspace } from '../shared/blueprint.mjs';
 import { benchmarkPair, caseFromRun, validateCases } from '../shared/benchmarks.mjs';
 
 const item = { id: 'shipping', name: 'Boundary', brief: ' Add tests.\n', criteria: 'Check both options.' };
@@ -53,4 +53,18 @@ test('block missing factories, mismatched projects, identical revisions, or inva
   for (const node of changed.factories[0].layers.flatMap((layer) => layer.nodes))
     if (node.checks) node.checks = node.checks.filter((id) => id !== 'scenario');
   assert.throws(() => benchmarkPair(item, fid, [baseline, changed], 'live'), /same source/);
+});
+
+test('only live versions with a project profile need a trusted baseline', () => {
+  const versions = structuredClone([baseline, candidate]);
+  for (const config of versions) {
+    config.factories[0] = setWorkspace(config.factories[0], '/example', 'main');
+    config.factories[0].requireApproval = true;
+  }
+  versions[1].factories[0].verification = { kind: 'node', project: 'package.json', restore: false, build: false };
+  const required = (mode) => benchmarkPair(item, fid, versions, mode).sides.map((side) => side.needsBaseline);
+  assert.deepEqual(required('live'), [false, true]);
+  assert.deepEqual(required('preview'), [false, false]);
+  versions.reverse();
+  assert.deepEqual(required('live'), [true, false]);
 });

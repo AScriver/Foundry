@@ -12,6 +12,9 @@ import {
 import { useEffect, useState } from 'react';
 import { api, duration, Problem, stamp } from './common';
 import { draftState, validationNote } from './improvement-draft.mjs';
+import { strategies, preventionInstruction } from '../shared/prevention.mjs';
+import { normalizeScope } from '../shared/scope.mjs';
+import { verificationPlan } from '../shared/verification.mjs';
 import './improvements.css';
 
 const icons = {
@@ -22,14 +25,18 @@ const icons = {
   wait: Clock3,
   setup: Wrench,
 };
-const stages = ['Evidence', 'Task', 'Run', 'Local branch', 'Validated'];
+const stages = ['Evidence', 'Task', 'Run', 'Local branch', 'Integration'];
 const scopes = { project: 'Project', self: 'Foundry', sample: 'Example' };
-function Progress({ status }) {
+const statusText = (status) => ({
+  closed: 'Operator assessment', integrated: 'Integration checked', verified: 'Regression verified',
+}[status] || status.replaceAll('-', ' '));
+
+function Progress({ status, scope }) {
   if (status === 'dismissed') return null;
   const progress =
-    status === 'closed'
+    ['verified','integrated'].includes(status) || (scope !== 'project' && status === 'closed')
       ? 5
-      : status === 'branch-ready'
+      : status === 'branch-ready' || status === 'closed'
         ? 4
         : status === 'eligible'
           ? 3
@@ -45,10 +52,110 @@ function Progress({ status }) {
           aria-current={index === progress ? 'step' : undefined}
         >
           {index < progress && <CircleCheck size={14} aria-label="Complete" />}
-          {label}
+          {index === 4 && scope !== 'project' ? 'Assessment' : label}
         </li>
       ))}
     </ol>
+  );
+}
+
+function HostConsent({ profile, revision, trusted, setTrusted }) {
+  return (
+    <div className="im-record">
+      <strong>Trusted host verification</strong>
+      {verificationPlan(profile).map((line, i) => <code key={i}>{line}</code>)}
+      <label className="im-confirm">
+        <input type="checkbox" checked={trusted} onChange={e => setTrusted(e.target.checked)} />
+        Run this project’s code outside the worker sandbox on this computer at {revision.slice(0,12)}.
+      </label>
+    </div>
+  );
+}
+
+function ProfileBaseline({ factory, authorized, authorize }) {
+  const [revision, setRevision] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  async function scan() {
+    setBusy(true);
+    setError('');
+    authorize('');
+    setRevision('');
+    try {
+      const result = await api('preflight', { factory });
+      if (!result.ok || !result.revision) throw Error(result.errors?.join(' ') || 'Review the project preflight.');
+      setRevision(result.revision);
+    } catch (e) { setError(e.message); }
+    finally { setBusy(false); }
+  }
+  return <>
+    <button onClick={scan} disabled={busy}>{busy ? 'Scanning…' : 'Inspect baseline revision'}</button>
+    <Problem message={error} />
+    {revision && <HostConsent profile={factory.verification} revision={revision}
+      trusted={authorized === revision} setTrusted={v => authorize(v ? revision : '')} />}
+  </>;
+}
+
+function IntegrationCheck({ item, act, busy }) {
+  const [target, setTarget] = useState(null);
+  const [guard, setGuard] = useState('');
+  const [trusted, setTrusted] = useState(false);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState('');
+  const request = { id: item.id, version: item.version, runId: item.runId, patchId: item.patchId };
+  const profile = item.task.verification;
+  async function inspect() {
+    setLoading(true);
+    setError('');
+    setTrusted(false);
+    setGuard('');
+    setTarget(null);
+    try { setTarget(await api('improvements', { ...request, action: 'inspectIntegration' })); }
+    catch (e) { setError(e.message); }
+    finally { setLoading(false); }
+  }
+  return (
+    <fieldset disabled={busy || loading}>
+      <b>Did the change land?</b>
+      <small>Merge the reviewed commit into the original target separately. Checking it here never performs a merge.</small>
+      <button onClick={inspect}>{loading ? 'Inspecting…' : 'Inspect integration'}</button>
+      <Problem message={error} />
+      {target && <>
+        <div className="im-record">
+          <b>{target.branch} · {target.revision.slice(0, 12)}</b>
+          <small>{target.files} reviewed file(s) still match. Rerun the frozen baseline on this commit.</small>
+          {target.commands.map((argv, i) => <code key={i}>{JSON.stringify(argv)}</code>)}
+        </div>
+        {!!target.guards.length && <label>
+          Optional regression proof
+          <select value={guard} onChange={e => setGuard(e.target.value)}>
+            <option value="">Check integration only</option>
+            {target.guards.map(path => <option key={path} value={path}>{path}</option>)}
+          </select>
+          <small>Run the selected Node test with read-only Node permissions. Require an assertion failure on the
+            original code and the same named test passing on the reviewed patch and integrated target.</small>
+        </label>}
+        {profile && <HostConsent profile={profile} revision={target.revision} trusted={trusted} setTrusted={setTrusted} />}
+        <button className="primary" disabled={!!profile && !trusted}
+          onClick={() => act('verifyIntegration', { ...request, guard, trustHost: trusted, expectedRevision: target.revision })}>
+          {guard ? 'Verify integration & replay regression' : 'Rerun integrated checks'}
+        </button>
+      </>}
+    </fieldset>
+  );
+}
+
+function IntegrationReceipt({ proof }) {
+  return (
+    <div className="im-validation">
+      <CircleCheck size={18} />
+      <div>
+        <strong>{proof.branch} · {proof.revision.slice(0,12)} · {proof.files} matching file(s)</strong>
+        <small>A passing suite reported {proof.passed} tests. {proof.guard
+          ? proof.guard.path + ': ' + proof.guard.reproduced + ' assertion failure(s) reproduced before, then passed.'
+          : 'No before/after regression proof recorded.'} Not deployment evidence.</small>
+      </div>
+    </div>
   );
 }
 
@@ -64,10 +171,11 @@ function Measures({ outcome, metrics: m }) {
 
 function Finding({ item, config, select, submit, busy, running }) {
   const [draft, setDraft] = useState(null);
-  const { brief, criteria, version, conflict } = draftState(item, draft);
+  const { brief, criteria, prevention, version, conflict } = draftState(item, draft);
   function edit(fields) {
-    const next = { brief, criteria, version, ...fields };
-    setDraft(next.brief === item.brief && next.criteria === item.criteria ? null : next);
+    const next = { brief, criteria, prevention, version, ...fields };
+    setDraft(next.brief === item.brief && next.criteria === item.criteria &&
+      JSON.stringify(next.prevention) === JSON.stringify(item.prevention) ? null : next);
   }
   const latest = [...item.evidence].sort((a, b) => b.finished.localeCompare(a.finished))[0];
   const [target, choose] = useState('');
@@ -84,10 +192,16 @@ function Finding({ item, config, select, submit, busy, running }) {
     (f) =>
       f.source &&
       f.requireApproval &&
-      (project ? !f.fullVerification && f.source === item.source && f.ref === item.ref : f.fullVerification),
+      (project ? !f.fullVerification && f.source === item.source && f.ref === item.ref &&
+        JSON.stringify(normalizeScope(f.scope)) === JSON.stringify(normalizeScope(item.gitScope)) : f.fullVerification),
   );
   const chosen = targets.find((f) => f.id === target);
+  const [consent, setConsent] = useState(null);
+  const key = [target, config.revision, item.version].join(':');
+  const authorized = consent?.key === key ? consent.revision : '';
+  const validPlan = !prevention || !!prevention.invariant.trim();
   async function act(action, fields) {
+    setConsent(null);
     if (await submit({ action, id: item.id, version: item.version, ...fields })) setDraft(null);
   }
   const runLink = (id, label) => (
@@ -106,22 +220,25 @@ function Finding({ item, config, select, submit, busy, running }) {
           {project && (
             <small title={item.source}>
               <bdi>
-                {item.source} · {item.ref || 'HEAD'}
+                {item.source} · {item.ref || 'HEAD'}{item.gitScope?.length ? ' · ' + item.gitScope.join(', ') : ''}
               </bdi>
             </small>
           )}
         </div>
         <strong className="im-stage" data-status={item.status}>
-          {item.status.replaceAll('-', ' ')}
+          {statusText(item.status)}
         </strong>
       </div>
-      {!sample && <Progress status={item.status} />}
+      {!sample && <Progress status={item.status} scope={item.scope} />}
       {item.resolution?.note && (
-        <div className="im-validation">
-          <CircleCheck size={18} />
-          <span>{item.resolution.note}</span>
+        <div className="im-record">
+          <strong>Operator assessment</strong> · {item.resolution.note}
+          {project && !item.resolution.integration && <small>No integration or regression proof recorded.</small>}
         </div>
       )}
+      {item.resolution?.integration && <IntegrationReceipt proof={item.resolution.integration} />}
+      {project && item.history.some(h => h.resolution?.integration) &&
+        <small>New evidence in this category reopened the finding. Compare the cases before assuming the same defect.</small>}
       <div className="im-proof">
         <span>{latest?.detail}</span>
         {latest && runLink(latest.id, 'Source')}
@@ -142,7 +259,7 @@ function Finding({ item, config, select, submit, busy, running }) {
       </details>
       {item.history.map((h, index) => (
         <div key={index} className="im-record">
-          Previous {h.resolution?.status || 'attempt'} {h.resolution?.note}
+          Previous {statusText(h.resolution?.status || 'attempt')} {h.resolution?.note}
           {h.resolution?.receipt?.branch}{' '}
           {(h.runId || h.resolution?.runId) && runLink(h.runId || h.resolution.runId, 'Previous candidate')}
           {h.brief && (
@@ -150,6 +267,8 @@ function Finding({ item, config, select, submit, busy, running }) {
               <summary>Previous task</summary>
               <p>{h.brief}</p>
               <p>{h.criteria}</p>
+              {h.prevention && <p>{preventionInstruction(h.prevention)}</p>}
+              {h.resolution?.integration && <IntegrationReceipt proof={h.resolution.integration} />}
             </details>
           )}
           {h.runIds?.map((id) => (
@@ -194,9 +313,10 @@ function Finding({ item, config, select, submit, busy, running }) {
             <summary>Latest saved text</summary>
             <p>{item.brief}</p>
             <p>{item.criteria}</p>
+            {item.prevention && <p>{preventionInstruction(item.prevention)}</p>}
           </details>
           {item.editable && (
-            <button disabled={busy} onClick={() => setDraft({ brief, criteria, version: item.version })}>
+            <button disabled={busy} onClick={() => setDraft({ brief, criteria, prevention, version: item.version })}>
               Keep my draft against latest version
             </button>
           )}
@@ -215,10 +335,27 @@ function Finding({ item, config, select, submit, busy, running }) {
             <>
               {project && (
                 <small>
-                  Inspect the source run first. Specify the behavior and the boundary to protect. Agents receive
-                  your brief and criteria, not the source logs.
+                  Inspect the source run first. Agents receive your plan, brief and criteria, not the source logs.
                 </small>
               )}
+              {project && prevention && <>
+                <label>Prevention strategy
+                  <select value={prevention.strategy}
+                    onChange={e => edit({ prevention: { ...prevention, strategy: e.target.value } })}>
+                    {strategies.map(([value, title], i) =>
+                      <option key={value} value={value}>{i + 1}. {title}</option>)}
+                  </select>
+                  <small>{strategies.find(([value]) => value === prevention.strategy)?.[2]}</small>
+                </label>
+                <label>Invariant to protect
+                  <textarea rows={2} maxLength={800} value={prevention.invariant}
+                    onChange={e => edit({ prevention: { ...prevention, invariant: e.target.value } })} />
+                </label>
+                {validPlan && <details>
+                  <summary>Instructions added to the task</summary>
+                  <p>{preventionInstruction(prevention)}</p>
+                </details>}
+              </>}
               <label>
                 {project ? 'Project improvement' : 'Foundry maintenance'} brief
                 <textarea
@@ -240,7 +377,7 @@ function Finding({ item, config, select, submit, busy, running }) {
             </>
           )}
           <div className="im-actions">
-            {!sample && <button onClick={() => act('save', { brief, criteria })}>Save draft</button>}
+            {!sample && <button disabled={!validPlan} onClick={() => act('save', { brief, criteria, prevention })}>Save draft</button>}
             <button className="ghost" onClick={() => act('dismiss')}>
               Dismiss
             </button>
@@ -249,7 +386,7 @@ function Finding({ item, config, select, submit, busy, running }) {
             <>
               <label>
                 Implementation factory
-                <select value={chosen?.id || ''} onChange={(e) => choose(e.target.value)}>
+                <select value={chosen?.id || ''} onChange={(e) => { setConsent(null); choose(e.target.value); }}>
                   <option value="">
                     {project ? 'Select a factory for this project…' : 'Select a Foundry maintenance factory…'}
                   </option>
@@ -262,7 +399,7 @@ function Finding({ item, config, select, submit, busy, running }) {
               </label>
               <small>
                 {project
-                  ? 'Use the same repository and ref, with patch checks, project tests or a project command on code changes, blocking review and approval.'
+                  ? 'Match the repository, ref and snapshot scope. Require patch checks, passing tests, blocking review and approval. Inventory alone does not count.'
                   : 'Requires a linked Foundry checkout, full verification, checks, blocking review and approval.'}
               </small>
               {chosen && (
@@ -279,6 +416,8 @@ function Finding({ item, config, select, submit, busy, running }) {
                     ))}
                 </details>
               )}
+              {chosen?.verification && <ProfileBaseline key={key} factory={chosen} authorized={authorized}
+                authorize={revision => setConsent({ key, revision })} />}
               <small>
                 {running
                   ? 'Pause the queue first.'
@@ -286,8 +425,9 @@ function Finding({ item, config, select, submit, busy, running }) {
               </small>
               <button
                 className="primary"
-                disabled={running || !chosen || !brief.trim() || !criteria.trim()}
-                onClick={() => act('queue', { factoryId: target, revision: config.revision, brief, criteria })}
+                disabled={running || !chosen || !brief.trim() || !criteria.trim() || !validPlan || (!!chosen.verification && !authorized)}
+                onClick={() => act('queue', { factoryId: target, revision: config.revision, brief, criteria, prevention,
+                  ...(chosen.verification ? { trustHost: true, expectedRevision: authorized } : {}) })}
               >
                 Authorize & queue live task
               </button>
@@ -299,6 +439,7 @@ function Finding({ item, config, select, submit, busy, running }) {
           <summary>Brief and acceptance criteria</summary>
           <p>{item.brief}</p>
           <p>{item.criteria}</p>
+          {item.prevention && <p>{preventionInstruction(item.prevention)}</p>}
         </details>
       )}
       {!conflict && item.status === 'eligible' && (
@@ -320,10 +461,16 @@ function Finding({ item, config, select, submit, busy, running }) {
           Local branch · <code>{item.receipt.branch}</code> · {item.receipt.commit.slice(0, 10)} · Not deployed
         </p>
       )}
+      {!conflict && project && ['branch-ready','closed'].includes(item.status) &&
+        item.receipt?.commit && item.task?.targetBranch && (
+        <IntegrationCheck key={item.version} {...{ item, act, busy }} />
+      )}
+      {project && ['branch-ready','closed'].includes(item.status) && !item.task?.targetBranch &&
+        <small>Machine verification requires a local integration branch recorded when this task was queued.</small>}
       {!conflict && item.status === 'branch-ready' && (
         <fieldset disabled={busy}>
           <label>
-            Validation note · required
+            Operator assessment · does not prove integration
             <textarea
               value={note}
               maxLength={4000}
@@ -334,7 +481,7 @@ function Finding({ item, config, select, submit, busy, running }) {
             disabled={!note.trim()}
             onClick={() => act('close', { note, runId: item.runId, patchId: item.patchId })}
           >
-            Confirm outcome & close
+            Record assessment & close
           </button>
         </fieldset>
       )}
@@ -394,6 +541,8 @@ export function Improvements({ config, select, factory, refresh }) {
         <p className="an-note" role="status">
           {busy === 'queue'
             ? 'Checking identity, preflight and baseline…'
+            : busy === 'verifyIntegration'
+              ? 'Checking the original target, patch and behavioral evidence…'
             : busy
               ? 'Updating improvement…'
               : 'Live runs suggest changes. You choose what to queue, promote and validate.'}
@@ -429,7 +578,7 @@ export function Improvements({ config, select, factory, refresh }) {
                   <span>
                     {item.title}
                     <small>
-                      {scopes[item.scope]} · {item.status.replaceAll('-', ' ')} · {item.count}{' '}
+                      {scopes[item.scope]} · {statusText(item.status)} · {item.count}{' '}
                       {item.count === 1 ? 'run' : 'runs'}
                     </small>
                   </span>

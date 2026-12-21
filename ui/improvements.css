@@ -45,7 +45,7 @@
 .im-inbox small { display:block; margin-top:3px; font-weight:450; color:var(--muted); text-transform:capitalize; }
 .im-finding { min-width:0; }
 .im-stage { border-radius:5px; padding:4px 9px; background:#ff8b5515; color:var(--an-work); }
-.im-stage:is([data-status="eligible"],[data-status="closed"],[data-status="branch-ready"]) { background:#4addb818; color:#65e2bf; }
+.im-stage:is([data-status="eligible"],[data-status="integrated"],[data-status="verified"],[data-status="branch-ready"]) { background:#4addb818; color:#65e2bf; }
 .im-progress { display:grid; grid-template-columns:repeat(5,minmax(0,1fr)); padding:0; margin:18px 0; gap:4px; list-style:none; }
 .im-progress li { display:flex; align-items:flex-start; gap:5px; line-height:1.25; color:var(--muted); font-size:12px; font-weight:550; padding-top:9px; border-top:3px solid var(--border); }
 .im-progress li.done { color:#65e2bf; border-color:#53d6b3; }
@@ -60,6 +60,10 @@
 .im-finding .im-record { padding-block:6px; }
 .im-finding fieldset { min-inline-size:0; }
 .im-finding select { max-width:100%; text-overflow:ellipsis; }
+.im-finding label.im-confirm { display:flex; align-items:flex-start; margin-top:10px; }
+.im-finding .im-confirm input { flex:0 0 16px; width:16px; height:16px; margin-top:3px; }
+.im-finding .im-record code { display:block; white-space:pre-wrap; overflow-wrap:anywhere; }
+.im-finding fieldset > button { white-space:normal; height:auto; min-height:36px; }
 @media(max-width:850px) {
   .im-board { grid-template-columns:minmax(0,1fr); }
   .im-inbox { display:flex; overflow-x:auto; }

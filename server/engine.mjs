@@ -31,7 +31,13 @@ import { classifyCheck } from './baselines.mjs';
 import { preflightWorkspace } from './preflight.mjs';
 import { isSelfProject } from './self-project.mjs';
 import { verifyFoundry } from './host-check.mjs';
-import { verifiedPatch } from '../shared/blueprint.mjs';
+import { verifyCandidate } from './verification.mjs';
+import { runRuntime } from './runtime-checks.mjs';
+import { commandPasses } from './improvement-evidence.mjs';
+import { checkGuards, checkGuardPatch } from './source-guard.mjs';
+import { parallelConflicts } from '../shared/parallel-conflicts.mjs';
+import { testDelta } from '../shared/test-delta.mjs';
+import { verifiedPatch, verifiedProfile, verifiedProject } from '../shared/blueprint.mjs';
 import { runUtility } from './nodes.mjs';
 import { writeState as store } from './state-file.mjs';
 
@@ -90,6 +96,7 @@ const badge = (r) => ({
   factoryId: r.factory.id,
   name: r.factory.name,
   brief: r.brief,
+  ...(r.plan && { plan: r.plan, outcome: r.criteria.slice(0, 240) }),
   started: r.started,
   finished: r.finished,
   step: r.step,
@@ -130,11 +137,15 @@ export class FactoryEngine {
   constructor(root, dependencies = {}) {
     this.root = root;
     this.active = null;
+    this.parallelLimit = 1;
+    this.allowSameProject = false;
+    this.concurrent = new Map();
     this.parked = new Map();
     this.services = {
       prepareWorkspace,
       isSelfProject,
       verifyFoundry,
+      verifyCandidate,
       runCheck,
       createPatch,
       runCodex,
@@ -191,11 +202,39 @@ export class FactoryEngine {
   }
   get(id) {
     if (this.active?.r.id === id) return this.active.r;
+    if (this.concurrent.has(id)) return this.concurrent.get(id).r;
     if (this.parked.has(id)) return this.parked.get(id).r;
     ensure(byId(this.history, id), 'Unknown run.');
     const saved = read(join(this.root, 'runs', id, 'run.json'));
     reconcileUsage(saved);
     return saved;
+  }
+  publicRun(id) {
+    const r = this.get(id);
+    if (!r.parallelPeers?.length) return r;
+    const reviewPaths = run => {
+      const gate = run.status === 'waiting' ? run.gate : run.status === 'completed' ? run.approval?.nodeId : null;
+      const step = gate && run.results[gate];
+      return step && step.patchId === run.checkpoint ? step.reviewPaths : null;
+    };
+    const paths = reviewPaths(r);
+    // Advisory only. A peer can be revising, stopped or awaiting its own gate.
+    // Never store a computed comparison as part of either approval.
+    const comparisons = r.parallelPeers.map(peerId => {
+      const comparison = { id: peerId };
+      try {
+        const peer = this.get(peerId);
+        comparison.status = peer.status;
+        const other = reviewPaths(peer);
+        if (paths && other) {
+          const conflicts = parallelConflicts(paths, other);
+          comparison.count = conflicts.length;
+          comparison.paths = conflicts.slice(0, 12);
+        }
+      } catch { /* Missing history or unsupported path: comparison unavailable. */ }
+      return comparison;
+    });
+    return { ...r, comparisons };
   }
   artifact(id, kind) {
     const r = this.get(id);
@@ -204,41 +243,76 @@ export class FactoryEngine {
     if (file.diagnostic) ensure(r.status === 'failed', 'Diagnostic patches are not delivery artifacts.');
     const source = file.diagnostic ? 'diagnostic.patch' : kind + '.txt';
     const data = readFileSync(join(this.root, 'runs', id, source), 'utf8');
-    if (kind === 'patch' && r.factory.fullVerification && r.gate)
+    if (kind === 'patch' && (r.factory.fullVerification || r.factory.verification) && r.gate)
       ensure(digest(data) === r.results[r.gate].patchId, 'Review patch changed. Start a fresh run.');
     return { name: file.name, data };
   }
-  projectKey(factory) {
-    // Lexical only: a preview never opens the selected project.
+  projectKey(factory, mode) {
     if (!factory.source) return 'bundled';
-    const path = resolve(factory.source);
+    let path = resolve(factory.source);
+    // Preview is lexical only. Live jobs must also recognize junctions and symlinks.
+    if (mode === 'live') {
+      try { path = realpathSync.native(path); } catch { /* Source validation reports unavailable projects. */ }
+    }
     return process.platform === 'win32' ? path.toLowerCase() : path;
   }
-  canStart(factory) {
-    if (this.active) return false;
-    const key = this.projectKey(factory);
-    return ![...this.parked.values()].some((job) => this.projectKey(job.r.factory) === key);
+  sameProject(job, factory, mode) {
+    return this.projectKey(job.r.factory) === this.projectKey(factory) ||
+      (mode === 'live' && job.r.mode === 'live' && job.project === this.projectKey(factory, mode));
   }
-  park() {
-    const job = this.active;
+  canStart(factory, mode) {
+    if (this.active) return false;
+    return ![...this.parked.values()].some((job) => this.sameProject(job, factory, mode));
+  }
+  workers() {
+    return this.active ? [this.active, ...this.concurrent.values()] : [];
+  }
+  pendingSlot() {
+    return this.workers().find(job => job.r.status === 'waiting' && job.r.gate && job.wake &&
+      !job.approving && !job.r.results[job.r.gate]?.verifying);
+  }
+  canQueue(factory, mode) {
+    const workers = this.workers();
+    // A shared checkout is opt-in. A parked approval still occupies its project;
+    // don't accumulate unbounded siblings by parking each one at the gate.
+    const same = [...workers, ...this.parked.values()].filter(j => this.sameProject(j, factory, mode));
+    if (same.length && (!this.allowSameProject || same.length >= this.parallelLimit)) return false;
+    return workers.length < this.parallelLimit || (this.parked.size < 8 && !!this.pendingSlot());
+  }
+  attach(job) {
+    if (this.active) this.concurrent.set(job.r.id, job);
+    else this.active = job;
+  }
+  detach(job) {
+    if (this.active === job) {
+      this.active = this.concurrent.values().next().value || null;
+      if (this.active) this.concurrent.delete(this.active.r.id);
+    } else this.concurrent.delete(job.r.id);
+  }
+  park(job = this.active) {
     // Gates always occupy their own layer. Only a suspended gate has no
     // sibling work or outstanding workspace operations in flight.
     ensure(job?.r.status === 'waiting' && job.r.gate && job.wake, 'Only a pending approval can be parked.');
     this.parked.set(job.r.id, job);
-    this.active = null;
+    this.detach(job);
     return job.r;
   }
-  start({ factoryId, revision, mode, brief, criteria, snapshot, queuedId, sourceRevision, baseline }) {
-    ensure(!this.active, 'Another factory is running.');
+  start({ factoryId, revision, mode, brief, criteria, snapshot, queuedId, sourceRevision, baseline, plan }) {
+    ensure(!this.active || queuedId, 'Another factory is running.');
     ensure(revision === (snapshot || this.config).revision, 'Configuration changed. Reload before starting.');
     ensure(['live', 'preview'].includes(mode), 'Choose Preview or Live.');
     const factory = snapshot ? snapshot.factory : byId(this.config.factories, factoryId);
     ensure(factory && factory.id === factoryId, 'Select a factory.');
-    ensure(this.canStart(factory), 'This project already has a run waiting for approval.');
+    ensure(queuedId ? this.canQueue(factory, mode) : this.canStart(factory, mode), 'This project already has a run waiting for approval or no worker is free.');
     const agents =
       snapshot?.agents || this.config.agents.filter((a) => allNodes(factory).some((n) => n.agentId === a.id));
     if (snapshot) validateConfig({ factories: [factory], agents, revision });
     validateStart(factory, brief, criteria, agents);
+    if (mode === 'live' && factory.verification) {
+      const proof = baseline?.projectVerification;
+      ensure(baseline?.status === 'passed' && verifiedProfile(proof, factory.verification, sourceRevision),
+        'Run a passing trusted baseline for this commit before starting.');
+    }
     const r = structuredClone({
       ...executionState(),
       id: randomUUID(),
@@ -249,6 +323,7 @@ export class FactoryEngine {
       factory,
       agents,
       queuedId,
+      plan,
       baseline,
       expectedRevision: sourceRevision,
       expectedCheckout: snapshot?.checkout,
@@ -260,11 +335,24 @@ export class FactoryEngine {
     });
     const dir = join(this.root, 'runs', r.id);
     mkdirSync(dir);
+    if (this.workers().length >= this.parallelLimit) this.park(this.pendingSlot());
     return this.dispatch(r, dir);
   }
   dispatch(r, dir, retryStep, increase, manual) {
     const job = new Job(this, r, dir);
-    this.active = job;
+    job.project = this.projectKey(r.factory, r.mode);
+    if (r.mode === 'live') {
+      const link = (run, id) => {
+        run.parallelPeers = [...new Set([...(run.parallelPeers || []), id])].slice(-8);
+      };
+      for (const peer of [...this.workers(), ...this.parked.values()]) {
+        if (peer.r.mode !== 'live' || !this.sameProject(peer, r.factory, r.mode)) continue;
+        link(r, peer.r.id);
+        link(peer.r, r.id);
+        peer.update();
+      }
+    }
+    this.attach(job);
     this.history = [badge(r), ...this.history.filter((item) => item.id !== r.id)];
     job.done = job.execute(retryStep, increase, manual);
     return r;
@@ -278,7 +366,7 @@ export class FactoryEngine {
     ensure(!this.active, 'Another factory is running.');
     const saved = this.get(id);
     ensure(resumable.includes(saved.status), 'Only failed, rejected or interrupted runs can resume.');
-    ensure(this.canStart(saved.factory), 'This project already has a run waiting for approval.');
+    ensure(this.canStart(saved.factory, saved.mode), 'This project already has a run waiting for approval.');
     const r = { ...executionState(), ...saved };
     ensure(!Object.values(r.results).some((step) => step.meterPending),
       'Incomplete token usage; no safe budget checkpoint. Start a fresh run.');
@@ -379,9 +467,9 @@ export class FactoryEngine {
   }
   async verify({ id, gate, attempt, patchId, workspace, sourceRevision, confirm }) {
     ensure(confirm === true, 'Confirm trusted host execution after reviewing the diff.');
-    const job = this.parked.get(id) || (this.active?.r.id === id ? this.active : null);
+    const job = this.parked.get(id) || this.concurrent.get(id) || (this.active?.r.id === id ? this.active : null);
     const r = job?.r;
-    ensure(r?.mode === 'live' && r.factory.fullVerification && r.status === 'waiting' &&
+    ensure(r?.mode === 'live' && (r.factory.fullVerification || r.factory.verification) && r.status === 'waiting' &&
       job.wake && gate && gate === r.gate, 'No matching live verification gate is pending.');
     const result = r.results[gate];
     const current = () => r.gate === gate && r.status === 'waiting' && r.results[gate] === result &&
@@ -389,17 +477,32 @@ export class FactoryEngine {
       patchId === r.checkpoint && workspace === job.cwd && workspace === r.workspace &&
       sourceRevision === r.sourceRevision;
     ensure(current(), 'Stale verification request. Review the current gate and patch.');
-    ensure(!result.verifying && !result.verification, 'Verification already running or completed.');
+    ensure(!result.verifying && !result.verification && !result.projectVerification, 'Verification already running or completed.');
     result.verifying = true;
     delete result.verificationError;
     try {
       job.log('Verification', 'Checking the reviewed patch, building and running all tests on the host.');
       const readPatch = async () => {
-        const patch = await job.s.createPatch(job.cwd, job.signal);
+        const patch = await job.s.createPatch(job.cwd, job.signal, r.factory.scope);
         ensure(current() && patch && digest(patch) === patchId, 'Workspace changed since review.');
         return patch;
       };
       const patch = await readPatch();
+      if (r.factory.verification) {
+        const profile = r.factory.verification;
+        const verification = await job.s.verifyCandidate({
+          source: r.factory.source, sourceRevision, scope: r.factory.scope, profile, patch, signal: job.signal,
+          runtime: profile.runtime ? (dir, env, signal) =>
+            runRuntime(dir, env, signal, profile, {artifactDir: job.dir}) : undefined,
+        });
+        await readPatch();
+        const evidence = { ...verification, passed: verification.ok === true };
+        ensure(verifiedProject(evidence, profile, patchId, sourceRevision), 'Incomplete or mismatched project verification.');
+        const delta = testDelta(r.baseline?.projectVerification, evidence);
+        ensure(delta.status === 'stable', 'Compared with baseline: ' + delta.reasons.join(' '));
+        result.projectVerification = evidence;
+        return evidence;
+      }
       ensure(await job.s.isSelfProject({ installation: job.s.installation, source: r.factory.source }),
         'Verification requires a linked worktree of this Foundry installation.');
       const verification = await job.s.verifyFoundry({
@@ -414,16 +517,18 @@ export class FactoryEngine {
       throw error;
     } finally {
       delete result.verifying;
-      job.log('Verification', result.verificationError || 'Build and full regression suite passed.',
-        result.verification ? 'success' : 'warn');
+      job.log('Verification', result.verificationError || (result.projectVerification ?
+        'Project verified · ' + result.projectVerification.tests + ' tests passed.' : 'Build and full regression suite passed.'),
+        result.verification || result.projectVerification ? 'success' : 'warn');
     }
   }
   action(id, action, expectedGateId, comment = '', attempt) {
     const parked = this.parked.get(id);
-    const job = parked || (this.active?.r.id === id ? this.active : null);
+    const job = parked || this.concurrent.get(id) || (this.active?.r.id === id ? this.active : null);
     ensure(job, 'This run is no longer active.');
     ensure(!job.approving && !job.r.results[job.r.gate]?.verifying, 'Wait for full verification to finish.');
-    const verifyApproval = action === 'approve' && job.r.mode === 'live' && job.r.factory.fullVerification;
+    const verifyApproval = action === 'approve' && job.r.mode === 'live' &&
+      (job.r.factory.fullVerification || job.r.factory.verification);
     if (['approve', 'reject', 'revise'].includes(action)) {
       ensure(
         expectedGateId && job.r.gate === expectedGateId && job.r.status === 'waiting',
@@ -437,7 +542,9 @@ export class FactoryEngine {
       if (verifyApproval) {
         const result = job.r.results[expectedGateId];
         ensure(attempt === current && result.patchId === job.r.checkpoint &&
-          verifiedPatch(result.verification, result.patchId, job.r.sourceRevision),
+          (job.r.factory.verification
+            ? verifiedProject(result.projectVerification, job.r.factory.verification, result.patchId, job.r.sourceRevision)
+            : verifiedPatch(result.verification, result.patchId, job.r.sourceRevision)),
           'Passing full verification is required for this gate attempt.');
       }
       validText(comment, 'Decision comment', 4000, action === 'revise');
@@ -448,13 +555,13 @@ export class FactoryEngine {
     const apply = () => {
       // A gate can move to the parked queue during the final digest check.
       if (action !== 'stop' && this.parked.has(id)) {
-        ensure(
-          !this.active || this.active.r.status === 'waiting',
-          'Another run is active. Wait until it finishes or reaches an approval gate.',
-        );
-        if (this.active) this.park();
+        if (this.workers().length >= this.parallelLimit) {
+          const slot = this.pendingSlot();
+          ensure(slot, 'Another run is active. Wait until it finishes or reaches an approval gate.');
+          this.park(slot);
+        }
         this.parked.delete(id);
-        this.active = job;
+        this.attach(job);
       }
       job.control(action, comment);
       return job.r;
@@ -514,7 +621,7 @@ class Job {
     try {
       // Use the same bounded, link-checking diff as delivery, but never put
       // these unapproved bytes in the reviewed patch file.
-      const patch = await this.s.createPatch(this.cwd, this.signal);
+      const patch = await this.s.createPatch(this.cwd, this.signal, this.r.factory.scope);
       this.signal.throwIfAborted();
       if (!patch || (r.checkpoint && r.checkpoint !== digest(patch))) return;
       writeFileSync(join(this.dir, 'diagnostic.patch'), patch);
@@ -526,9 +633,10 @@ class Job {
   }
   async checkApproval(gate) {
     const result = this.r.results[gate];
-    const patch = await this.s.createPatch(this.cwd, this.signal);
+    const patch = await this.s.createPatch(this.cwd, this.signal, this.r.factory.scope);
     if (digest(patch) !== result.patchId) {
       delete result.verification;
+      delete result.projectVerification;
       result.verificationError = 'Workspace changed since full verification. Approval stopped.';
       this.log('Verification', result.verificationError, 'warn');
       throw new Error(result.verificationError);
@@ -672,7 +780,7 @@ class Job {
         checkUsage(r);
         this.log('Engine', 'Resuming frozen revision ' + r.revision + ' at ' + this.layers[i].name + '.');
         if (r.mode === 'live' && r.checkpoint) {
-          const current = digest(await this.s.createPatch(this.cwd, this.signal));
+          const current = digest(await this.s.createPatch(this.cwd, this.signal, this.r.factory.scope));
           ensure(current === r.checkpoint, 'Workspace changed since the checkpoint. Start a fresh run.');
         }
         this.signal.throwIfAborted();
@@ -758,7 +866,7 @@ class Job {
     } catch (e) {
       if (e.measuredStop && !r.usagePartial && !this.signal.aborted) {
         try {
-          const current = digest(await this.s.createPatch(this.cwd, this.signal));
+          const current = digest(await this.s.createPatch(this.cwd, this.signal, this.r.factory.scope));
           if (this.stopCheckpoint && current !== this.stopCheckpoint)
             this.log('Engine', 'Workspace changed since the checkpoint. Start a fresh run.', 'error');
           else r.checkpoint = current;
@@ -781,7 +889,7 @@ class Job {
         this.signal.aborted || this.rejected ? 'warn' : 'error',
       );
     } finally {
-      if (this.engine.active === this) this.engine.active = null;
+      this.engine.detach(this);
       this.engine.parked.delete(r.id);
       this.finishRun();
     }
@@ -956,6 +1064,7 @@ class Job {
         signal,
         r.factory.ref || 'HEAD',
         r.expectedRevision,
+        r.factory.scope,
       );
       ensure(
         !r.expectedRevision || r.expectedRevision === workspace.revision,
@@ -974,7 +1083,7 @@ class Job {
       for (const warning of report.warnings || []) this.log('Preflight', warning, 'warn');
       ensure(report.ok, 'Preflight failed: ' + report.errors.join('; '));
     }
-    if (this.s.managedWorkspace) r.checkpoint = digest(await this.s.createPatch(this.cwd, signal));
+    if (this.s.managedWorkspace) r.checkpoint = digest(await this.s.createPatch(this.cwd, signal, this.r.factory.scope));
     return r.brief + '\n\nAcceptance criteria\n' + r.criteria;
   }
   async agent(n, result, log) {
@@ -1022,6 +1131,9 @@ class Job {
       result.maxCommands ? `Workspace command limit: ${result.maxCommands} per attempt. File edits do not count.` : '',
       agent.prompt,
       n.instructions,
+      r.factory.scope?.length ? 'Only these repository paths are in scope: ' + JSON.stringify(r.factory.scope) : '',
+      r.factory.guards?.length ? 'Project architecture requirements:\n' +
+        r.factory.guards.map(g => g.path + ': ' + g.hint).join('\n') : '',
       r.factory.lessons?.length ? 'Operator-approved guidance:\n' + r.factory.lessons.join('\n') : '',
       'Task: ' + r.brief,
       'Acceptance criteria: ' + r.criteria,
@@ -1104,7 +1216,7 @@ class Job {
       ensure(verdict === 'PASS', 'No explicit PASS verdict. Review the agent output.');
     }
     if (this.isWriter(n) && this.s.managedWorkspace) {
-      const checkpoint = digest(await this.s.createPatch(this.cwd, this.signal));
+      const checkpoint = digest(await this.s.createPatch(this.cwd, this.signal, this.r.factory.scope));
       if (!r.budgetStop) r.checkpoint = checkpoint;
     }
     return result.text;
@@ -1126,10 +1238,16 @@ class Job {
         const name = checks[check][0];
         log('Checking · ' + name);
         try {
+          if (check === 'changes' && r.factory.guards?.length) {
+            await checkGuards(this.cwd, r.factory.guards, signal);
+            lines.push('Architecture checks passed · ' + r.factory.guards.length);
+          }
           const report =
             check === 'command' && this.s.runProjectCommand
               ? await this.s.runProjectCommand(this.cwd, n.argv, signal)
               : await this.s.runCheck(this.cwd, check, signal, n.argv);
+          if (check === 'command' || check === 'tests')
+            (result.testCounts ??= {})[check] = commandPasses(check, n.argv, report);
           lines.push(name + '\n' + clip(report, 4000));
           result.text = lines.join('\n\n');
           if (report.startsWith('Skipped:')) log(name + ' · ' + report, 'warn');
@@ -1144,7 +1262,7 @@ class Job {
               r.factory.fullVerification && r.budgetLimit && r.factory.repair && n.repairTo &&
               !r.fixtureRepairUsed && r.repairs < this.maxRepairs && r.sourceRevision === r.expectedRevision &&
               r.sourceRevision && r.checkpoint && r.tokensRemaining > (r.factory.reviewReserve || 0)) {
-            const patch = await this.s.createPatch(this.cwd, signal);
+            const patch = await this.s.createPatch(this.cwd, signal, this.r.factory.scope);
             if (digest(patch) === r.checkpoint) {
               const advice = fixtureRepair({ error: e, patch, cwd: this.cwd, node: n, baseline: r.baseline, check });
               if (advice && !r.fixtureRepairUsed) {
@@ -1171,8 +1289,17 @@ class Job {
     }
     const output = this.nodes.at(-1);
     if (n.type === 'gate' || output.patch || r.approval) {
-      const patch = await this.s.createPatch(this.cwd, signal);
-      if (n.type === 'gate' && r.factory.fullVerification)
+      // A sibling can be admitted after this run has already reached its gate.
+      const trackPaths = n.type === 'gate';
+      const patch = await this.s.createPatch(this.cwd, signal, r.factory.scope, trackPaths ? paths => {
+        if (paths.length <= 1500 && Buffer.byteLength(JSON.stringify(paths)) <= 81920)
+          result.reviewPaths = paths;
+      } : undefined);
+      if (r.factory.guards?.length) {
+        checkGuardPatch(patch, r.factory.guards);
+        log('Architecture checks passed · ' + r.factory.guards.length);
+      }
+      if (n.type === 'gate' && (r.factory.fullVerification || r.factory.verification))
         ensure(patch, 'Full verification needs a non-empty patch. Check the selected route and its writer.');
       result.patchId = digest(patch);
       if (n.type === 'output' && r.approval)
@@ -1184,6 +1311,12 @@ class Job {
         !r.checkpoint || r.checkpoint === result.patchId,
         'Workspace changed after verification. Start a fresh run.',
       );
+      if (n.type === 'output' && r.factory.verification) {
+        const gate = r.results[r.approval.nodeId];
+        ensure(gate?.status === 'completed' && gate.attempt === r.approval.attempt &&
+          verifiedProject(gate.projectVerification, r.factory.verification, result.patchId, r.sourceRevision),
+          'Delivery requires project verification on the final edit.');
+      }
       if (n.type === 'output' && r.factory.fullVerification) {
         const gate = r.results[r.approval.nodeId];
         ensure(gate?.status === 'completed' && gate.attempt === r.approval.attempt &&
@@ -1204,6 +1337,8 @@ class Job {
       prepared: now(),
       source: r.factory.source || 'Bundled shipping example',
       verification: r.factory.fullVerification ? r.results[r.approval.nodeId].verification : undefined,
+      projectVerification: r.factory.verification ? r.results[r.approval.nodeId].projectVerification : undefined,
+      scope: r.factory.scope,
       sourceRevision: r.sourceRevision,
       baseline: r.baseline,
       brief: r.brief,

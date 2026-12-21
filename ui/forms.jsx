@@ -1,4 +1,5 @@
 import { useMemo, useState } from 'react';
+import { ProjectSettings } from './project-settings.jsx';
 import {
   ArrowUp,
   ArrowDown,
@@ -260,7 +261,8 @@ export function FactoryForm({ config, factory, close, save, create }) {
   }
   const view = useMemo(() => {
     const f = setWorkspace(draft, project ? source.trim() : '', ref);
-    if (recommendation && recommendation.source === f.source && (recommendation.ref || '') === (f.ref || ''))
+    if (recommendation && recommendation.source === f.source && (recommendation.ref || '') === (f.ref || '') &&
+        JSON.stringify(recommendation.scope) === JSON.stringify(f.scope))
       f.layers = copy(recommendation.layers);
     return f;
   }, [draft, source, ref, project, recommendation]);
@@ -281,7 +283,7 @@ export function FactoryForm({ config, factory, close, save, create }) {
       f.id = uid();
       if (template !== 'current') bindStarterProfiles(next, f);
       next.factories.push(f);
-    } else Object.assign(byId(next.factories, f.id), f);
+    } else next.factories = next.factories.map(item => item.id === f.id ? f : item);
     if (agentNameExists(next.factories, f)) throw new Error('That factory name is in use.');
     return save(next, f.id);
   }
@@ -379,6 +381,11 @@ export function FactoryForm({ config, factory, close, save, create }) {
             Only trusted local projects. The run gets committed files, not uncommitted edits, installed
             dependencies or remote credentials.
           </small>
+          {!view.fullVerification && source.trim() && <ProjectSettings
+            factory={view} onChange={updated => {
+              setDraft(updated);
+              setRecommendation(null);
+            }} />}
           {!draft.source && !recommendation && allNodes(draft).some((n) => n.checks?.includes('scenario')) && (
             <Info>
               Example-only tests and the shipping task are removed. Start with patch integrity and scan for checks
@@ -435,8 +442,8 @@ export function FactoryForm({ config, factory, close, save, create }) {
         </Field>
       </div>
       <Toggle
-        value={!!view.fullVerification || !!draft.requireApproval}
-        set={(requireApproval) => setDraft({ ...draft, requireApproval: !!view.fullVerification || requireApproval })}
+          value={!!view.fullVerification || !!view.verification || !!draft.requireApproval}
+          set={(requireApproval) => setDraft({ ...draft, requireApproval: !!view.verification || !!view.fullVerification || requireApproval })}
         label="Require human approval before delivery"
         hint="Stops delivery unless an approval gate has cleared the final changes. Add a gate in the designer."
       />
@@ -1575,7 +1582,8 @@ export function RunForm({
       close={close}
       subtitle={factory.name + '  ·  ' + factory.layers.length + ' layers  ·  ' + nodes.length + ' nodes'}
       onSave={launch}
-      disabled={missing || (!preview && !!report && !report.ok)}
+      disabled={missing || (!preview && ((!!report && !report.ok) ||
+        (!!factory.verification && (!report?.baselineId || report.baseline?.status !== 'passed'))))}
       saveLabel={
         queued ? (
           <>
@@ -1628,12 +1636,15 @@ export function RunForm({
           Simulates routing and approval decisions only. No project reads, checks, model calls or deliverables.
         </Info>
       ) : (
+        <>
+        {factory.verification && <Info>Run a passing project baseline before starting. Scan the snapshot to review the commands.</Info>}
         <Preflight
           factory={factory}
           onResult={setReport}
           onApply={save && !queueOnly ? applyChecks : undefined}
           applyLabel="Save suggested checks & close"
         />
+        </>
       )}
       <Brief value={value} set={set} required />
       {!preview && (

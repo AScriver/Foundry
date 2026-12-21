@@ -1,4 +1,7 @@
 import { ancestorIds, graphIssues } from './graph.mjs';
+import { normalizeScope, inScope } from './scope.mjs';
+import { validateVerification } from './verification.mjs';
+import { validateGuards } from './source-guard.mjs';
 
 export function verifiedPatch(result, patchId, sourceRevision) {
   return result?.passed === true && result.built === true && result.skipped === 0 &&
@@ -226,11 +229,17 @@ export function routedTemplate() {
 }
 export const defaultConfig = () => structuredClone({ revision: 1, agents: starterAgents, factories: [example] });
 
-export const quickCoverage = 'Quick checks do not establish full coverage: the hard-link fixture in test/nodes.test.mjs needs filesystem writes, opt-in Codex sandbox tests need FOUNDRY_TEST_SANDBOX=1, and no UI build or browser QA runs. Full verification builds and requires all tests with zero skips. Browser QA remains manual.';
+export const quickCoverage = 'Quick checks do not establish full coverage: hard-link fixtures need filesystem permissions, opt-in Codex sandbox tests need FOUNDRY_TEST_SANDBOX=1, and no UI build or browser QA runs. Full verification builds and requires the default suite with zero skips. Browser QA is separate.';
+
 
 export function setWorkspace(draft, source, ref) {
   const f = structuredClone(draft);
   const oldSource = f.source;
+  if (oldSource !== source || !source) {
+    delete f.scope;
+    delete f.verification;
+    delete f.guards;
+  }
   f.source = source;
   f.ref = source ? ref.trim() : '';
   const first = f.layers[0].nodes[0];
@@ -305,6 +314,9 @@ function insertQuickCheck(factory) {
 
 export function configureFoundry(draft, { source, ref, suites = readOnlySuites }) {
   const factory = setWorkspace(draft, source, ref);
+  delete factory.scope;
+  delete factory.guards;
+  delete factory.verification;
   factory.fullVerification = factory.requireApproval = true;
   if (!allNodes(factory).some((node) => node.type === 'check')) insertQuickCheck(factory);
   for (const node of allNodes(factory)) {
@@ -497,7 +509,32 @@ export function validateUtility(node) {
   } else throw new Error('Unknown utility type.');
 }
 
+export function verifiedProfile(proof, profile, revision) {
+  if (!profile || proof?.passed !== true || !revision || proof.sourceRevision !== revision) return false;
+  return Number.isSafeInteger(proof.tests) && proof.tests > 0 &&
+    Number.isSafeInteger(proof.skipped) && proof.skipped >= 0 &&
+    (!profile.build || proof.built === true) && (!profile.restore || proof.restored === true) &&
+    (!profile.runtime || (proof.runtime?.ok === true && Number.isSafeInteger(proof.runtime.tests) && proof.runtime.tests > 0));
+}
+export function verifiedProject(proof, profile, patchId, revision) {
+  return !!patchId && verifiedProfile(proof, profile, revision) && proof.patchId === patchId;
+}
+
+export function validateProjectOptions(f) {
+  const scope = normalizeScope(f.scope);
+  if (scope.length || f.verification || f.guards?.length)
+    ensure(f.source && !f.fullVerification, 'Select a local Git project for project settings.');
+  if (f.guards !== undefined) validateGuards(f.guards);
+  if (f.verification !== undefined) {
+    validateVerification(f.verification);
+    ensure(f.requireApproval, 'Project verification requires a human approval gate.');
+    for (const name of [f.verification.project, f.verification.tests].filter(Boolean))
+      ensure(!scope.length || inScope(name, scope), 'Include ' + name + ' in the snapshot scope.');
+  }
+}
+
 function validateFactoryOptions(f) {
+  validateProjectOptions(f);
   if (f.ref !== undefined) {
     validText(f.ref, 'Git reference', 256, false);
     ensure(
@@ -672,6 +709,13 @@ export function validateConfig(config) {
   return config;
 }
 export function validateStart(factory, brief, criteria, agents) {
+  validateProjectOptions(factory);
+  if (factory.verification) {
+    const nodes = allNodes(factory);
+    const last = nodes.findLastIndex(n => n.type === 'agent' && byId(agents, n.agentId)?.access === 'workspace-write');
+    ensure(last >= 0 && nodes.at(-1).patch && nodes.slice(last + 1).some(n => n.type === 'gate'),
+      'Project verification needs a writer, then human approval and a patch output.');
+  }
   validText(brief, 'Task brief', 12000);
   validText(criteria, 'Acceptance criteria', 8000);
   ensure(factory.layers.length > 2, 'Add a working layer between the brief and output.');

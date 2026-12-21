@@ -11,25 +11,66 @@ import {
   Boxes,
   BookMarked,
   ListPlus,
+  Layers,
 } from 'lucide-react';
 import { allNodes, byId } from '../shared/blueprint.mjs';
+import { verificationPlan } from '../shared/verification.mjs';
 import { forkVersion, saveBlock, insertBlock } from '../shared/library.mjs';
 import { api, Dialog, Field, Problem, Info, IconButton, stamp, Status } from './common';
 import './operations.css';
+import { AdoptBranch } from './intake';
+export { Intake } from './intake';
+
+function FrozenSource({ item }) {
+  return (
+    <div className="queue-source">
+      <small>
+        {item.source || 'Bundled example'}
+        {item.source &&
+          ' · ' + (item.ref || 'HEAD') + ' · ' + (item.scope?.join(', ') || 'Entire repository')}
+      </small>
+      {item.verification && (
+        <>
+          <small>
+            Host verification · {item.verification.kind === 'dotnet' ? '.NET' : 'Node'} ·{' '}
+            {item.verification.project}
+          </small>
+          <pre>{verificationPlan(item.verification).join('\n')}</pre>
+        </>
+      )}
+      {item.commands?.map((a, k) => (
+        <pre key={k}>{JSON.stringify(a)}</pre>
+      ))}
+    </div>
+  );
+}
 
 export function Queue({ state, open, selected, showRun, refresh }) {
   const queue = state.queue;
-  const runId = state.active?.id;
+  const workers =
+    state.workers ?? (state.active ? [{ ...state.active, name: state.active.factory.name }] : []);
+  const limit = queue.parallelLimit || 1;
+  const same = queue.allowSameProject === true;
+  const [adopt, setAdopt] = useState(null);
   const [error, problem] = useState(''),
     [busy, setBusy] = useState(false);
   const [confirm, setConfirm] = useState('');
-  async function act(action, id) {
+  const occupied = !!workers.length || !!state.pending?.length;
+  const capacityLocked = busy || queue.running || (occupied && !!queue.items.length);
+  async function act(action, id, slots, independent) {
     problem('');
     setBusy(true);
     try {
+      if (action === 'inspect') {
+        const candidate = await api('intake', { action, id });
+        setAdopt({ item: queue.items.find((i) => i.id === id), candidate });
+        return;
+      }
       const result = await api('queue', {
         action,
         id,
+        limit: action === 'parallel' ? slots : limit,
+        allowSameProject: action === 'parallel' ? independent : same,
         entries: action === 'start' ? queue.items.map((i) => i.id) : undefined,
       });
       setConfirm('');
@@ -51,11 +92,16 @@ export function Queue({ state, open, selected, showRun, refresh }) {
           <div>
             <h1>Work queue</h1>
             <p>
-              {queue.running ? 'Processing in priority order' : 'Paused'} · {queue.items.length} waiting ·{' '}
+              {queue.running ? 'Processing in priority order' : queue.items.length ? 'Dispatch paused' :
+                workers.length ? 'All tasks dispatched' : 'Idle'} · {queue.items.length} waiting ·{' '}
               {state.pending?.length || 0} parked for review
             </p>
           </div>
           <div className="row wrap">
+            <button onClick={() => open({ kind: 'intake' })}>
+              <Layers />
+              Plan work
+            </button>
             <button onClick={() => open({ kind: 'issue', queueOnly: true })}>
               <GitBranch />
               Import issue
@@ -84,19 +130,69 @@ export function Queue({ state, open, selected, showRun, refresh }) {
           </div>
         </header>
         <Problem message={error} />
-        {runId && (
-          <button className="queue-active" onClick={() => showRun(runId)}>
-            <Activity />
-            View active run · {state.active?.factory?.name} <Status status={state.active?.status} />
-          </button>
-        )}
+        <div className="queue-capacity">
+          <label>
+            Worker slots
+            <select
+              value={limit}
+              onChange={(e) => {
+                const n = Number(e.target.value);
+                act('parallel', undefined, n, n > 1 && same);
+              }}
+              disabled={capacityLocked || (occupied && limit === 3)}
+            >
+              {[1, 2, 3].map((n) => (
+                <option key={n} value={n} disabled={occupied && n < limit}>
+                  {n}
+                </option>
+              ))}
+            </select>
+          </label>
+          <small>
+            {workers.length} active · More slots can increase concurrent usage. Resets to one on restart.
+          </small>
+          {occupied && (
+            <small>While work is active, you can increase capacity only with an empty, paused queue.</small>
+          )}
+          {limit > 1 && (
+            <div className="queue-independent">
+              <label>
+                <input
+                  type="checkbox"
+                  checked={same}
+                  disabled={capacityLocked || (occupied && same)}
+                  onChange={(e) => act('parallel', undefined, limit, e.target.checked)}
+                />
+                Allow independent runs of the same project
+              </label>
+              <small>
+                Each run starts from its own snapshot, with separate approvals and branches. Nothing merges
+                automatically. Use Plan work for changes that depend on each other.
+              </small>
+            </div>
+          )}
+        </div>
+        {workers.length > 0 && <div className="queue-workers">
+          {workers.map(job => (
+            <button key={job.id} title={job.brief} className="queue-worker" onClick={() => showRun(job.id)}>
+              <span className="row"><Activity />{job.mode === 'live' ? 'Live' : 'Preview'} · {job.id.slice(0,8)}
+                <span className="spacer" /><Status status={job.status} /></span>
+              <b>{job.brief.split('\n')[0]}</b>
+              <small>{job.criteria}</small>
+              <span className="row">{job.name} · {job.step + 1}/{job.layers} {job.layer}
+                {job.tokens > 0 && ' · ' + job.tokens.toLocaleString() + ' tokens'}</span>
+              <progress aria-label="Workflow layer" max={job.layers} value={job.step + 1} />
+            </button>
+          ))}
+        </div>}
         {state.pending?.map((job) => (
           <button key={job.id} title={job.brief} className="queue-active" onClick={() => showRun(job.id)}>
             <Clock3 />
-            Review {job.name} · v{job.revision} · {job.mode} <Status status={job.status} />
+            Review {job.name} · {job.id.slice(0, 8)} · {job.brief.slice(0, 65)} <Status status={job.status} />
           </button>
         ))}
-        {confirm && (
+        {adopt && <AdoptBranch {...adopt} close={() => setAdopt(null)} refresh={refresh} />}
+        {confirm && (pending || confirm === 'all') && (
           <Dialog
             title={pending ? 'Run this task now?' : 'Start the queue?'}
             close={() => setConfirm('')}
@@ -106,19 +202,25 @@ export function Queue({ state, open, selected, showRun, refresh }) {
             <Info>
               {pending
                 ? 'This overrides the scheduled time.'
-                : 'Eligible tasks run in order until the queue is empty or paused. Scheduled items require the server to stay running. A server restart pauses dispatch.'}{' '}
+                : 'Up to ' +
+                  limit +
+                  ' isolated slots. Scheduled items require the server to stay running. A server restart pauses dispatch.'}{' '}
               Live jobs can consume Codex usage and execute local project checks. Preview jobs do not.
             </Info>
+            {same && (
+              <Info>
+                Independent tasks for one project may run concurrently. They cannot see each other’s edits.
+                Approve and integrate their branches separately. Planned dependencies still wait.
+              </Info>
+            )}
             {(pending ? [pending] : queue.items).map((i) => (
               <div key={i.id}>
                 <b>
                   {i.name} · {i.mode} · r{i.revision}
                 </b>
-                <p>{i.brief}</p>
-                <small>{i.source || 'Bundled example'}</small>
-                {i.commands?.map((a, k) => (
-                  <pre key={k}>{JSON.stringify(a)}</pre>
-                ))}
+                <p>{i.plan ? 'Step ' + i.plan.step + ' · ' + i.criteria : i.brief}</p>
+                <FrozenSource item={i} />
+                {i.dependency && <p>{i.dependency.reason}</p>}
               </div>
             ))}
           </Dialog>
@@ -128,8 +230,8 @@ export function Queue({ state, open, selected, showRun, refresh }) {
             <ListPlus />
             <h3>Queue another brief</h3>
             <p>
-              New tasks use the selected factory, <b>{selected.name}</b>. Open a different factory first to queue
-              work for another project.
+              New tasks use the selected factory, <b>{selected.name}</b>. Open a different factory first to
+              queue work for another project.
             </p>
             <button onClick={() => open({ kind: 'run', queueOnly: true })}>Queue a task</button>
           </div>
@@ -141,7 +243,10 @@ export function Queue({ state, open, selected, showRun, refresh }) {
               <b>{item.name}</b>
               <code className={item.mode}>{item.mode}</code>
               <small>
-                v{item.revision} · {item.sourceRevision?.slice(0, 10) || 'Simulation'}
+                v{item.revision} ·{' '}
+                {item.dependency && item.mode === 'live'
+                  ? 'Awaiting base'
+                  : item.sourceRevision?.slice(0, 10) || 'Simulation'}
               </small>
               <span className="spacer" />
               {item.notBefore && <small>Scheduled {stamp(item.notBefore)}</small>}
@@ -164,22 +269,47 @@ export function Queue({ state, open, selected, showRun, refresh }) {
                 onClick={() => act('remove', item.id)}
               />
             </div>
-            <p>{item.brief}</p>
-            {!item.eligible && !item.blocked && (
+            {item.plan && (
+              <div className="queue-plan">
+                <b>
+                  Step {item.plan.step} / {item.plan.total}
+                </b>
+                <small>
+                  {item.plan.kind} · {item.plan.size} · {item.plan.risk} risk
+                </small>
+                {item.plan.adoptedRun && <small>Adopted {item.ref}</small>}
+                {item.plan.independent && <small>Independent · original snapshot</small>}
+              </div>
+            )}
+            <p>{item.plan ? item.criteria : item.brief}</p>
+            {item.dependency && (
+              <div className="queue-plan">
+                <small>{item.dependency.reason}</small>
+                {item.dependency.runId && (
+                  <button onClick={() => showRun(item.dependency.runId)}>Previous run</button>
+                )}
+                {item.dependency.status === 'handoff' && (
+                  <button disabled={busy || queue.running} onClick={() => act('inspect', item.id)}>
+                    <GitBranch /> Adopt branch
+                  </button>
+                )}
+              </div>
+            )}
+            {!item.eligible && !item.blocked && !item.dependency && (
               <p>Waiting for a worker or an earlier decision on this project.</p>
             )}
             <Problem message={item.blocked} />
             <details>
-              <summary>Acceptance criteria & source</summary>
-              <p>{item.criteria}</p>
-              <small>{item.source || 'Bundled example'}</small>
+              <summary>{item.plan ? 'Brief' : 'Acceptance criteria'}, source &amp; verification</summary>
+              <p>{item.plan ? item.brief : item.criteria}</p>
+              <FrozenSource item={item} />
             </details>
           </article>
         ))}
         <small>
           Tasks pin the factory and agent profiles at enqueue time. Live jobs check the source revision again.
-          Scheduled times are local. One job executes at a time. At approval, up to eight projects can wait while
-          unrelated projects proceed. Pause affects future starts, not the current run.
+          Scheduled times are local. At approval, up to eight projects can wait while unrelated projects
+          proceed. Pause affects future starts, not the current run.
         </small>
       </div>
     </main>

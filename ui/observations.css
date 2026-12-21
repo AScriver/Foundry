@@ -1,0 +1,51 @@
+.observation,
+.observation-input {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 14px;
+  background: #1b1c22;
+  overflow-wrap: anywhere;
+}
+.observation {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 12px;
+}
+.observation-heading,
+.observation-controls {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+}
+.observation-heading button { margin-left: auto; }
+.observation-heading b,
+.observation-input summary,
+.observation summary {
+  color: var(--orange);
+  font-size: 13px;
+}
+.observation summary,
+.observation-input summary { cursor: pointer; }
+.observation details,
+.observation-input > :not(summary) { margin-top: 12px; }
+.observation p,
+.observation-input p,
+.observation-input li {
+  font-size: 13px;
+  line-height: 1.5;
+  margin: 6px 0;
+  white-space: pre-line;
+}
+.observation-input code {
+  font: 12px var(--mono);
+  display: block;
+  white-space: pre-wrap;
+  margin: 10px 0;
+}
+.observation-input fieldset { border: 0; padding: 0; min-width: 0; }
+@media (max-width: 680px) {
+  .observation { grid-template-columns: minmax(0, 1fr); }
+  .observation-heading button { margin-left: 0; }
+}

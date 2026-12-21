@@ -1,4 +1,18 @@
 import { summarizeRun } from '../shared/metrics.mjs';
+import { preventionFor } from '../shared/prevention.mjs';
+import { diffAssertions, jsonAssertions } from '../shared/blueprint.mjs';
+
+// Recommend a constraint from the kind of check that failed. Never borrow
+// filenames, selected values, reviewer text or logs for a generated prompt.
+function preventionPlan(kind, failedRules) {
+  if (kind === 'rework' && failedRules.length) {
+    if (failedRules.every(rule => Object.hasOwn(jsonAssertions, rule.operator)))
+      return { strategy: 'api', invariant: 'The producer must enforce the expected JSON contract, including missing versus null values and exact types.' };
+    if (failedRules.every(rule => Object.hasOwn(diffAssertions, rule.operator)))
+      return { strategy: 'static', invariant: 'Reject the out-of-scope edit while allowing the intended change. Preserve the existing path restrictions.' };
+  }
+  return preventionFor(kind);
+}
 
 // A project gets a project task, never a request to change the orchestrator.
 // Descriptions use fixed vocabulary; the linked run holds private diagnostics.
@@ -8,10 +22,13 @@ function projectSignals(run, m) {
   const checks = failed('check');
   const regression = checks.some((n) => n.attempts.some((a) => a.reason === 'regression'));
   const setup = checks.some((n) => n.attempts.some((a) => ['existing', 'environment'].includes(a.reason)));
-  const scenario = failed('scenario').length > 0;
+  const scenarios = new Set(failed('scenario').map(n => n.id));
+  const scenario = scenarios.size > 0;
+  const failedRules = [];
   const revision = /^[a-f0-9]{40,64}$/.test(run.sourceRevision) ? run.sourceRevision.slice(0, 12) : '';
   const checkKinds = new Set();
   for (const node of run.factory.layers.flatMap((l) => l.nodes)) {
+    if (scenarios.has(node.id)) failedRules.push(...(node.assertions || []));
     if (!checks.some((n) => n.id === node.id)) continue;
     if (node.checks?.includes('tests')) checkKinds.add('Node tests');
     if (node.checks?.includes('command'))
@@ -35,7 +52,7 @@ function projectSignals(run, m) {
     .filter(Boolean)
     .join(' ');
   const add = (kind, title, brief, criteria) =>
-    signals.push({ kind, title, evidence: facts, brief: facts + ' ' + brief, criteria });
+    signals.push({ kind, title, evidence: facts, brief: facts + ' ' + brief, criteria, prevention: preventionPlan(kind, failedRules) });
   if (setup)
     add(
       'setup',

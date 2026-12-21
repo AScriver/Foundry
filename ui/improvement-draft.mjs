@@ -1,7 +1,9 @@
 export function draftState(item, draft) {
-  const changed = draft && (draft.brief !== item.brief || draft.criteria !== item.criteria);
-  const { brief, criteria, version } = changed ? draft : item;
-  return { brief, criteria, version, conflict: version !== item.version || (!!changed && !item.editable) };
+  const changed = draft && (draft.brief !== item.brief || draft.criteria !== item.criteria ||
+    draft.prevention?.strategy !== item.prevention?.strategy || draft.prevention?.invariant !== item.prevention?.invariant);
+  const { brief, criteria, version, prevention } = changed ? draft : item;
+  return { brief, criteria, version, ...(prevention ? { prevention } : {}),
+    conflict: version !== item.version || (!!changed && !item.editable) };
 }
 
 // A recurring finding reuses the card, never the prior candidate's evidence.

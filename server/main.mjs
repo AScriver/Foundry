@@ -1,12 +1,13 @@
 import { createServer } from 'node:http';
 import { randomUUID } from 'node:crypto';
-import { readFile } from 'node:fs/promises';
+import { readFile, lstat } from 'node:fs/promises';
 import { join, extname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { FactoryEngine } from './engine.mjs';
 import { detectCodex } from './codex.mjs';
 import { ensure } from '../shared/blueprint.mjs';
 import { Operations, userTask } from './operations.mjs';
+import { Observations } from './observations.mjs';
 import { Improvements } from './improvements.mjs';
 import { Delivery, readIssue } from './delivery.mjs';
 import { preflight } from './preflight.mjs';
@@ -41,7 +42,7 @@ const mime = {
   '.woff2': 'font/woff2',
   '.woff': 'font/woff',
 };
-let engine, operations, delivery, improvements, loop;
+let engine, operations, delivery, improvements, observations, loop;
 async function body(req) {
   ensure(req.headers['content-type'] === 'application/json', 'Expected JSON.');
   let data = '';
@@ -80,6 +81,7 @@ const server = createServer(async (req, res) => {
       if (path === '/api/metrics') return send(engine.history.map(metrics));
       if (path === '/api/improvements') return send(improvements.list());
       if (path === '/api/queue') return send(operations.state());
+      if (path === '/api/observations') return send(observations.state());
       if (path === '/api/versions') return send(operations.listVersions());
       if (/^\/api\/versions\/\d+$/.test(path)) return send(operations.version(Number(path.split('/').at(-1))));
       if (path === '/api/state')
@@ -89,7 +91,12 @@ const server = createServer(async (req, res) => {
           config: engine.config,
           history: engine.history,
           queue: operations.state(),
-          active: engine.active?.r || null,
+          active: engine.active ? engine.publicRun(engine.active.r.id) : null,
+          workers: engine.workers().map(({r}) => ({
+            id: r.id, name: r.factory.name, brief: r.brief, step: r.step, status: r.status,
+            mode: r.mode, criteria: r.criteria, layer: r.factory.layers[r.step]?.name,
+            layers: r.factory.layers.length, tokens: r.tokensUsed,
+          })),
           pending: [...engine.parked.values()].map(({ r }) => ({
             id: r.id,
             name: r.factory.name,
@@ -99,10 +106,23 @@ const server = createServer(async (req, res) => {
             status: r.status,
           })),
         });
+      const shot = path.match(/^\/api\/runs\/([a-f0-9-]{36})\/(runtime-[a-f0-9-]{36}\.png)$/);
+      if (shot) {
+        const [, id, name] = shot;
+        const r = engine.get(id);
+        ensure(Object.values(r.results).some(step => step.projectVerification?.runtime?.artifacts?.includes(name)),
+          'No runtime capture for this attempt.');
+        const file = join(engine.root, 'runs', id, name);
+        const stat = await lstat(file);
+        ensure(stat.isFile() && stat.nlink === 1 && stat.size <= 8 * 1024 * 1024, 'Invalid capture.');
+        const bytes = await readFile(file);
+        res.writeHead(200, { 'Content-Type': 'image/png' });
+        return res.end(bytes);
+      }
       const match = path.match(/^\/api\/runs\/([a-f0-9-]{36})(?:\/(report|patch))?$/);
       if (match) {
         const [, id, kind] = match;
-        if (!kind) return send(engine.get(id));
+        if (!kind) return send(engine.publicRun(id));
         const file = engine.artifact(id, kind);
         res.writeHead(200, {
           'Content-Type': 'text/plain; charset=utf-8',
@@ -123,6 +143,7 @@ const server = createServer(async (req, res) => {
       if (req.headers['x-foundry'] !== nonce || req.headers.origin !== origin)
         return send({ error: 'Reload Foundry to reconnect.' }, 403);
       const data = await body(req);
+      if (path === '/api/observations') return send(observations.act(data));
       if (path === '/api/improvements') return send(await improvements.act(data));
       if (path === '/api/self-project') {
         const factory = engine.config.factories.find((f) => f.id === data.factoryId);
@@ -136,12 +157,15 @@ const server = createServer(async (req, res) => {
       if (path === '/api/action')
         return send(await engine.action(data.id, data.action, data.gate, data.comment, data.attempt));
       if (path === '/api/retry') return send(await improvements.retryRequest(data));
+      if (path === '/api/intake')
+        return send(await operations.intake(data, (factory, sourceRevision) =>
+          baselines.resolve({baselineId: data.baselineId, factory, sourceRevision})));
       if (path === '/api/queue')
         return send(
           data.action === 'add'
             ? await operations.enqueue(data, recordedBaseline(data))
             : data.action === 'pair'
-              ? await operations.pair(data)
+              ? await operations.pair(data, (request) => baselines.resolve(request))
               : operations.command(data),
         );
       if (path === '/api/preflight') {
@@ -151,6 +175,7 @@ const server = createServer(async (req, res) => {
           installation: base,
           runRoot: join(engine.root, 'runs'),
           baseline: data.baseline === true,
+          trustHost: data.trustHost === true,
           expectedRevision: data.expectedRevision,
           signal: controller.signal,
         });
@@ -183,10 +208,16 @@ server.once('error', (e) => {
 server.listen(port, '127.0.0.1', () => {
   engine = new FactoryEngine(join(base, '.local'), { installation: base });
   operations = new Operations(engine);
+  observations = new Observations(engine.root);
   delivery = new Delivery(engine);
   void delivery.recoverPending();
   improvements = new Improvements(engine, operations, delivery, base);
   loop = setInterval(() => {
+    try {
+      observations.tick();
+    } catch (e) {
+      console.error('Project signals:', e.message);
+    }
     try {
       improvements.scan();
     } catch (e) {
@@ -205,7 +236,7 @@ server.listen(port, '127.0.0.1', () => {
 async function shutdown() {
   clearInterval(loop);
   server.close();
-  const jobs = engine ? [engine.active, ...engine.parked.values()].filter(Boolean) : [];
+  const jobs = engine ? [...engine.workers(), ...engine.parked.values()] : [];
   for (const job of jobs) job.control('stop');
   await Promise.allSettled(jobs.map((job) => job.done));
   process.exit(0);

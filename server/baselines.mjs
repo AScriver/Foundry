@@ -40,7 +40,8 @@ export class Baselines {
     const { status, results } = report?.baseline || {};
     if (!['passed', 'failed'].includes(status) || !Array.isArray(results) || !results.length) return;
     if (!report.revision || typeof report.revision !== 'string') return;
-    const baseline = structuredClone({ status, results });
+    const baseline = structuredClone({ status, results,
+      ...(report.baseline.projectVerification && {projectVerification: report.baseline.projectVerification}) });
     const bytes = Buffer.byteLength(JSON.stringify(baseline));
     if (bytes > maxBytes) throw new Error('Baseline too large to retain. Select fewer checks.');
     const key = fingerprint(factory);

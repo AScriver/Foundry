@@ -35,7 +35,9 @@ function fixture(t) {
     isSelfProject: async ({ source }) => source === root,
     preflight: async (factory, options) => {
       assert.equal(options.baseline, true);
-      return { ok: true, revision: sha, baseline: { status: 'passed', results: [{ ok: true }] } };
+      return { ok: true, revision: sha, baseline: { status: 'passed', results: [
+        { ok: true, nodeId: 'tests', check: 'tests', output: '1 Node test(s) passed.' },
+      ] } };
     },
   };
   const calls = [];
@@ -466,7 +468,8 @@ test('project promotion uses matching checks, baseline and branch; a new correct
   results.classify.branch = 'no';
   delete results.signoff.verification;
   assert.equal(current().status, 'blocked');
-  job.baseline = { status: 'passed', results: [{ ok: true, nodeId: 'tests', check: 'tests' }] };
+  job.baseline = { status: 'passed', results: [{ ok: true, nodeId: 'tests', check: 'tests', output: '1 Node test(s) passed.' }] };
+  results.tests.testCounts = { tests: 1 };
   job.expectedRevision = sha;
   assert.equal(current().status, 'eligible');
   job.baseline.results[0].nodeId = 'wrong';
@@ -503,4 +506,54 @@ test('validation notes cannot follow a recurring finding to a replacement candid
   assert.equal(validationNote({ ...item, runId:'two' }, draft), '');
   assert.equal(validationNote({ ...item, receipt:{commit:'other'} }, draft), '');
   assert.equal(validationNote(item, null), '');
+});
+
+test('project intake refuses inventory-only commands even with an otherwise valid approval workflow', async t => {
+  const f = projectFixture(t);
+  const suite = allNodes(f.target).find(n => n.id === 'tests');
+  suite.checks = ['changes', 'command'];
+  suite.argv = ['dotnet', 'sln', './Example.sln', 'list'];
+  await assert.rejects(f.act('queue'), /project tests/);
+  assert.equal(f.tracker.queue.items.length, 0);
+});
+
+test('a finding and saved prevention plan are bound to the exact snapshot scope', async t => {
+  const f = projectFixture(t);
+  const item = f.current();
+  const prevention = { strategy: 'static', invariant: 'A client file must never import a server module.' };
+  await f.act('save', { prevention });
+  const draft = { ...f.current(), prevention: { ...prevention, strategy: 'api' } };
+  assert(draftState({ ...f.current(), version: 5000 }, draft).conflict);
+  const restored = f.open().list().items.find(i => i.id === item.id);
+  assert.deepEqual(restored.prevention, prevention);
+  f.record('other-scope', { scope: ['Projects/WWW/'] });
+  assert.equal(f.current().count, 1);
+  f.target.scope = ['Projects/WWW/'];
+  await assert.rejects(f.act('queue'), /scope/);
+  delete f.target.scope;
+  await assert.rejects(f.act('save', { prevention: { strategy:'invalid', invariant:'No' } }), /strategy/);
+  await assert.rejects(f.act('queue', { prevention: { strategy:'tool', invariant:' ' } }), /invariant/);
+  await f.act('queue');
+  const [entry] = f.tracker.queue.items;
+  assert(entry.task.brief.includes(prevention.invariant));
+  assert(entry.task.brief.includes('Static check'));
+  assert(!entry.task.brief.includes('private error'));
+});
+
+test('host profile requires a reviewed commit and explicit trust before running a baseline', async t => {
+  const f = projectFixture(t);
+  f.target.verification = { kind: 'node', project:'package.json', restore:false, build:false };
+  const inspect = f.tracker.inspect;
+  f.tracker.inspect = () => { throw Error('Unexpected host execution'); };
+  await assert.rejects(f.act('queue', { expectedRevision:sha }), /authorize/);
+  await assert.rejects(f.act('queue', { trustHost:true }), /revision/);
+  f.tracker.inspect = async (factory, options) => {
+    assert.equal(options.trustHost, true);
+    assert.equal(options.expectedRevision, sha);
+    const report = await inspect(factory, options);
+    report.baseline.projectVerification = { sourceRevision:sha, passed:true, tests:2, skipped:0 };
+    return report;
+  };
+  await f.act('queue', { trustHost:true, expectedRevision:sha });
+  assert.equal(f.tracker.queue.items[0].baseline.projectVerification.tests, 2);
 });

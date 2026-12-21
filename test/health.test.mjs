@@ -236,3 +236,19 @@ test('full verification at a waiting gate requires matching measured patch and r
   gate.verification.patchId = 'patch';
   assert.match(report().detail, /waiting.*verification passed/);
 });
+
+test('project verification health reports regressions and only counts proof for this checkpoint', () => {
+  const factory = git();
+  factory.verification = { kind: 'node', project: 'package.json', build: false, restore: false };
+  const gate = { status: 'waiting', patchId: 'patch', verificationError: 'More tests were skipped.' };
+  const run = { factory, agents: starterAgents, mode: 'live', checkpoint: 'patch',
+    sourceRevision: 'rev', results: { signoff: gate } };
+  const row = () => factoryHealth({ run }).evidenceRows.find(r => r.title === node(factory, 'signoff').name);
+  assert.equal(row().gap, true);
+  assert.match(row().detail, /More tests were skipped/);
+  delete gate.verificationError;
+  gate.projectVerification = { passed: true, tests: 4, skipped: 1, patchId: 'patch', sourceRevision: 'rev' };
+  assert.match(row().detail, /4 project tests passed · 1 skipped/);
+  run.checkpoint = 'different';
+  assert.equal(row().unverified, true);
+});

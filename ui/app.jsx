@@ -41,7 +41,8 @@ import { AgentForm, NodeForm, RunForm, FactoryForm, LayerForm } from './forms';
 import { Agents, Guide, Runs, Runtime, Details } from './pages';
 import './style.css';
 import './panels.css';
-import { Queue, Issue, Lessons, Versions, Blocks } from './operations';
+import { Queue, Issue, Lessons, Versions, Blocks, Intake } from './operations';
+import { Observations } from './observations.jsx';
 import { Cases } from './benchmarks';
 import { Deliver } from './delivery';
 import { Analytics } from './analytics';
@@ -266,7 +267,8 @@ function App() {
     if (active(next)) {
       setState((s) => ({
         ...s,
-        active: s.pending?.some((p) => p.id === next.id) ? s.active : next,
+        active: s.pending?.some((p) => p.id === next.id) ||
+          (s.active && s.workers?.some(w => w.id === next.id)) ? s.active : next,
         history: [
           {
             id: next.id,
@@ -391,6 +393,14 @@ function App() {
       break;
     case 'issue':
       dialog = <Issue {...context} open={open} />;
+      break;
+    case 'intake':
+      dialog = <Intake selected={modal.factory || selected} prior={modal.prior} state={state}
+        close={close} refresh={load} onQueued={() => setPage('Queue')} />;
+      break;
+    case 'observations':
+      dialog = <Observations close={close} config={config} onDraft={(prior, factory) =>
+        open({kind:'intake', prior, factory})} />;
       break;
     case 'delivery':
       dialog = (
@@ -537,7 +547,9 @@ function App() {
           run={run}
           open={inspect}
           reviewBlocked={
-            state.pending?.some((p) => p.id === run.id) && !!state.active && state.active.status !== 'waiting'
+            state.pending?.some((p) => p.id === run.id) &&
+            (state.workers?.length || 0) >= (state.queue.parallelLimit || 1) &&
+            !state.workers?.some(w => w.status === 'waiting')
           }
           onDecision={modal.kind === 'decision' ? manage : null}
         />
@@ -769,6 +781,12 @@ function App() {
                     Factory lessons
                   </button>
                   <hr />
+                  <button onClick={() => open({kind:'intake'})}>
+                    <ListTodo />Plan work
+                  </button>
+                  <button onClick={() => open({kind:'observations'})}>
+                    <Activity />Project signals
+                  </button>
                   <button onClick={() => open({ kind: 'issue' })}>
                     <GitBranch />
                     Import GitHub issue

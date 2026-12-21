@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { Plus, CopyPlus, Check, ChevronRight, Download, ExternalLink, Terminal, Search } from 'lucide-react';
 import { allNodes, byId } from '../shared/blueprint.mjs';
 import { validTokens } from '../shared/metrics.mjs';
+import { verificationPlan } from '../shared/verification.mjs';
 import { api, Dialog, Info, IconButton, Field, Status, stamp, time, duration, Problem, fileLink } from './common';
 import { quickCoverage } from '../shared/blueprint.mjs';
 import { FilesPanel, nodeInfo } from './floor';
@@ -68,7 +69,7 @@ export function Runs({ history, select }) {
   const filtered = history.filter(
     (r) =>
       (!mode || r.mode === mode) &&
-      [r.name, r.brief, r.status, r.id].join(' ').toLowerCase().includes(filter.toLowerCase()),
+      [r.name, r.brief, r.outcome, r.status, r.id, r.plan?.id].join(' ').toLowerCase().includes(filter.toLowerCase()),
   );
   return (
     <main className="page">
@@ -98,8 +99,8 @@ export function Runs({ history, select }) {
           {filtered.map((r) => (
             <button key={r.id} onClick={() => select(r.id)}>
               <span>
-                <b>{r.name}</b>
-                <small>{r.brief}</small>
+                <b>{r.name}{r.plan && ' · Step ' + r.plan.step + '/' + r.plan.total}</b>
+                <small>{r.outcome || r.brief}</small>
               </span>
               <code className={r.mode}>{r.mode}</code>
               <Status status={r.status} />
@@ -292,9 +293,10 @@ export function Details({ run, open, close, node, file, onDecision, gate: review
     );
   }
   const approval = byId(allNodes(run.factory), run.gate);
-  const full = run.mode === 'live' && run.factory.fullVerification;
+  const profile = run.mode === 'live' && run.factory.verification;
+  const full = run.mode === 'live' && (run.factory.fullVerification || !!profile);
   const step = run.results[run.gate || run.approval?.nodeId];
-  const evidence = step?.verification;
+  const evidence = profile ? step?.projectVerification : step?.verification;
   const busy = checking || step?.verifying;
   async function verify() {
     if (!window.confirm('Have you reviewed the diff and trust this code? Build and tests execute on your host in a disposable checkout, NOT a sandbox.')) return;
@@ -469,6 +471,8 @@ export function Details({ run, open, close, node, file, onDecision, gate: review
           </details>
         )}
         <h4>Task</h4>
+        {run.plan && <small>Plan {run.plan.id.slice(0, 8)} · Step {run.plan.step}/{run.plan.total}
+          {run.plan.independent && ' · Independent'}{run.plan.adoptedRun && ' · Based on ' + run.plan.adoptedRun.slice(0, 8)}</small>}
         <p>{run.brief}</p>
         <p>{run.criteria}</p>
       </div>
@@ -487,17 +491,39 @@ export function Details({ run, open, close, node, file, onDecision, gate: review
             );
           })}
       </div>
+      {run.comparisons?.length > 0 && <section className="project-evidence">
+        <strong>Parallel changes</strong>
+        {run.comparisons.map(peer => <div key={peer.id}>
+          <b>{peer.id.slice(0, 8)} · {peer.status || 'Unavailable'}</b>
+          {peer.count === undefined ? <p>No comparable review patch yet.</p> :
+            peer.count ? <Problem message={peer.count + ' overlapping paths: ' + peer.paths.join(', ') +
+              (peer.count > peer.paths.length ? ' …' : '')} /> : <p>No overlapping file paths detected.</p>}
+        </div>)}
+        <small>File names alone cannot prove compatibility. Integrate separately and recheck the combined change.</small>
+      </section>}
       {gate ? preview : <FilesPanel run={run} open={open} />}
       {full && (
         <>
-          <Info>{quickCoverage}</Info>
+          {profile ? <section className="project-evidence">
+            <strong>Project verification · {profile.kind === 'dotnet' ? '.NET' : 'Node.js'}</strong>
+            {run.baseline?.projectVerification && <small>Baseline · {run.baseline.projectVerification.tests} passed
+              {' · '}{run.baseline.projectVerification.skipped} skipped. Fewer passes or more skips block approval.</small>}
+            {verificationPlan(profile).map((line,i) => <code key={i}>{line}</code>)}
+          </section> : <Info>{quickCoverage}</Info>}
           {evidence ? (
-            <Info>Build passed · {evidence.tests} tests passed · {evidence.skipped} skipped · {evidence.durationMs} ms
-              <br />Commit {evidence.sourceRevision}<br />Patch {evidence.patchId}</Info>
+            <section className="project-evidence">
+              <Info>{evidence.built ? 'Build passed · ' : ''}{evidence.tests} tests passed · {evidence.skipped} skipped · {evidence.durationMs} ms
+                <br />Commit {evidence.sourceRevision}<br />Patch {evidence.patchId}</Info>
+              {evidence.runtime && <><strong>Runtime · {evidence.runtime.tests} checks passed</strong>
+                <pre>{evidence.runtime.output}</pre>
+                {evidence.runtime.artifacts?.map(file => <a key={file} href={'/api/runs/' + run.id + '/' + file} target="_blank" rel="noreferrer">
+                  <img src={'/api/runs/' + run.id + '/' + file} alt="Verified browser state" /></a>)}
+              </>}
+            </section>
           ) : busy ? <Info>Building and running the full suite on the host…</Info> : gate && (
             <>
               <Info>Review the diff first. Only run trusted code: this executes on the host in a disposable checkout, not a sandbox.</Info>
-              <button type="button" disabled={!text || reviewBlocked} onClick={verify}>Verify build and full suite</button>
+              <button type="button" disabled={!text || reviewBlocked} onClick={verify}>{profile ? 'Verify reviewed patch' : 'Verify build and full suite'}</button>
               {(checkError || step?.verificationError) && <Problem message={checkError || step.verificationError} />}
             </>
           )}
@@ -564,7 +590,8 @@ export function Guide({ close }) {
         <summary>How to build your own factory</summary>
         <p>
           Open the factory name menu → New factory. Start with a template or an empty work layer. For local Git,
-          choose a trusted checkout root. Only committed files are copied; dependencies are not installed.
+          choose a trusted checkout root. Snapshot scope can include selected folders and shared files.
+          A trusted verification profile can restore dependencies in a disposable copy, separate from agent work.
         </p>
         <p>
           Use Agents to create roles. Add a node to a layer or insert a new layer. Automatic links join adjacent
@@ -642,7 +669,7 @@ export function Runtime({ close, cli, refresh, locked, shutdown }) {
         locally. Runs, snapshots and reports stay in the project’s <b>.local</b> folder.
       </Info>
       <p>
-        One job executes at a time. A project waiting for review can yield to an unrelated queued project. Leaving
+        Queue starts with one worker. Enable additional slots for independent runs, up to three at a time. Leaving
         the tab does not stop the server. If the server restarts, unfinished runs are marked interrupted, never
         auto-approved.
       </p>

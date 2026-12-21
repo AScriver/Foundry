@@ -1,13 +1,23 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync, readFileSync, mkdirSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
-import { allNodes, byId, ensure, validateStart, validText } from '../shared/blueprint.mjs';
+import { allNodes, byId, ensure, validateStart, validText, verifiedProfile } from '../shared/blueprint.mjs';
 import { benchmarkPair, validateCases } from '../shared/benchmarks.mjs';
 import { writeState as save } from './state-file.mjs';
 import { resolveSource } from './workspace.mjs';
+import { dependency, intake } from './intake.mjs';
 
 const read = (path) => JSON.parse(readFileSync(path, 'utf8'));
 const now = () => new Date().toISOString();
+function profileReady({ task, snapshot, baseline }) {
+  const profile = snapshot.factory.verification;
+  return (
+    !profile ||
+    task.mode !== 'live' ||
+    (baseline?.status === 'passed' &&
+      verifiedProfile(baseline.projectVerification, profile, task.sourceRevision))
+  );
+}
 export function userTask(body) {
   const { factoryId, revision, brief, criteria, mode, sourceRevision } = body;
   if (sourceRevision)
@@ -29,8 +39,8 @@ export class Operations {
     this.items = existsSync(this.queueFile) ? read(this.queueFile) : [];
     this.running = false;
     // A run may have reached disk before dispatch removed its queue entry.
-    const dispatched = new Set(engine.history?.map(run => run.queuedId).filter(Boolean));
-    const pending = this.items.filter(item => !dispatched.has(item.id));
+    const dispatched = new Set(engine.history?.map((run) => run.queuedId).filter(Boolean));
+    const pending = this.items.filter((item) => !dispatched.has(item.id));
     if (pending.length !== this.items.length) {
       this.items = pending;
       this.persist();
@@ -99,6 +109,9 @@ export class Operations {
     return this.listVersions();
   }
   canDispatch(item) {
+    if (dependency(this, item)) return false;
+    if (!profileReady(item)) return false;
+    if (this.engine.canQueue) return this.engine.canQueue(item.snapshot.factory, item.task.mode);
     const { active, parked } = this.engine;
     if (!active) return this.engine.canStart(item.snapshot.factory);
     if (active.r.status !== 'waiting' || parked.size >= 8) return false;
@@ -108,9 +121,15 @@ export class Operations {
   state() {
     return {
       running: this.running,
+      parallelLimit: this.engine.parallelLimit || 1,
+      allowSameProject: this.engine.allowSameProject === true,
       items: this.items.map(({ task, snapshot, baseline, ...item }) => ({
-        eligible: this.canDispatch({ snapshot }),
         ...item,
+        eligible: this.canDispatch({ task, snapshot, baseline, ...item }),
+        dependency: dependency(this, { task, ...item }),
+        ref: snapshot.factory.ref,
+        scope: structuredClone(snapshot.factory.scope),
+        verification: structuredClone(snapshot.factory.verification),
         mode: task.mode,
         brief: task.brief,
         criteria: task.criteria,
@@ -147,6 +166,13 @@ export class Operations {
   }
   append(entries) {
     ensure(this.items.length + entries.length <= 100, 'Queue limit reached (100).');
+    for (const entry of entries) {
+      if (!entry.plan?.after)
+        ensure(
+          profileReady(entry),
+          'Run a trusted project baseline on this exact revision before queuing a live task.',
+        );
+    }
     for (const { task, notBefore } of entries)
       ensure(
         !this.items.some((i) => JSON.stringify(i.task) === JSON.stringify(task) && i.notBefore === notBefore),
@@ -166,11 +192,14 @@ export class Operations {
     );
     return this.append([entry]);
   }
-  async pair({ factoryId, brief, criteria, mode, revisions }) {
+  intake(body, resolveBaseline) {
+    return intake(this, body, resolveBaseline);
+  }
+  async pair({ factoryId, brief, criteria, mode, revisions, baselineIds }, resolveBaseline) {
     ensure(!this.running, 'Pause the queue before adding a comparison.');
     ensure(Array.isArray(revisions) && revisions.length === 2, 'Choose two workspace versions.');
     const snapshots = revisions.map((v) => this.version(v).config);
-    benchmarkPair({ id: 'pair', name: 'Comparison', brief, criteria }, factoryId, snapshots, mode);
+    const { sides } = benchmarkPair({ id: 'pair', name: 'Comparison', brief, criteria }, factoryId, snapshots, mode);
     const entries = await Promise.all(
       snapshots.map((config) =>
         this.prepare({ factoryId, revision: config.revision, brief, criteria, mode }, config),
@@ -180,6 +209,22 @@ export class Operations {
       entries[0].task.sourceRevision === entries[1].task.sourceRevision,
       'The two versions resolve to different commits. Choose matching source revisions.',
     );
+    // Recheck each baseline against the saved version and freshly resolved commit,
+    // never the current draft or a client-supplied verification result.
+    const used = new Set();
+    for (const [index, side] of sides.entries()) {
+      if (!side.needsBaseline) continue;
+      const baselineId = Array.isArray(baselineIds) && baselineIds.length === 2 && baselineIds[index];
+      ensure(
+        typeof baselineId === 'string' && baselineId && !used.has(baselineId) && resolveBaseline,
+        'Run a separate trusted baseline for v' + revisions[index] + ' before queuing this comparison.',
+      );
+      used.add(baselineId);
+      const entry = entries[index];
+      entry.baseline = resolveBaseline({
+        baselineId, factory: entry.snapshot.factory, sourceRevision: entry.task.sourceRevision,
+      });
+    }
     ensure(!this.running, 'Queue started. Pause it and try again.');
     return this.append(entries);
   }
@@ -193,37 +238,82 @@ export class Operations {
       (i) => !i.blocked && this.canDispatch(i) && (!i.notBefore || Date.parse(i.notBefore) <= Date.now()),
     );
     if (item) this.dispatch(item);
-    else if (this.items.every((i) => i.blocked)) this.running = false;
+    else if (
+      this.items.every((i) => {
+        const wait = dependency(this, i);
+        return (
+          i.blocked ||
+          (wait &&
+            (i.task.mode === 'live' ||
+              ['queued', 'failed', 'interrupted', 'stopped', 'rejected'].includes(wait.status)))
+        );
+      })
+    )
+      this.running = false;
   }
   dispatch(item) {
-    ensure(!this.engine.history?.some(run => run.queuedId === item.id), 'This entry already has a run.');
-    ensure(this.canDispatch(item), 'Another task is using this project or the worker is busy. Finish it first.');
+    ensure(!dependency(this, item), 'This step must wait for its predecessor.');
+    ensure(!this.engine.history?.some((run) => run.queuedId === item.id), 'This entry already has a run.');
+    ensure(
+      this.canDispatch(item),
+      'Another task is using this project or the worker is busy. Finish it first.',
+    );
     item.dispatching = true;
     this.persist();
     let run;
     try {
-      if (this.engine.active) this.engine.park();
+      if (!this.engine.canQueue && this.engine.active) this.engine.park();
       run = this.engine.start({
         ...item.task,
         baseline: item.baseline,
         snapshot: item.snapshot,
         queuedId: item.id,
+        plan: item.plan,
       });
       this.items = this.items.filter((i) => i !== item);
     } catch (e) {
       item.dispatching = false;
       item.blocked = e.message;
-      if (this.engine.history?.some(record => record.queuedId === item.id))
-        this.items = this.items.filter(i => i !== item);
+      if (this.engine.history?.some((record) => record.queuedId === item.id))
+        this.items = this.items.filter((i) => i !== item);
       this.running = false;
     }
     this.persist();
     if (!this.items.length) this.running = false;
     return run;
   }
-  command({ action, id, entries }) {
+  command({ action, id, entries, limit, allowSameProject }) {
+    if (action === 'start' || action === 'run') {
+      if (limit !== undefined)
+        ensure(limit === (this.engine.parallelLimit || 1), 'Worker slots changed. Review the queue again.');
+      if (allowSameProject !== undefined)
+        ensure(
+          allowSameProject === (this.engine.allowSameProject === true),
+          'Project concurrency changed. Review the queue again.',
+        );
+    }
     if (action === 'pause') this.running = false;
-    else if (action === 'start') {
+    else if (action === 'parallel') {
+      ensure(!this.running, 'Pause the queue before changing worker slots.');
+      ensure(Number.isInteger(limit) && limit >= 1 && limit <= 3, 'Choose 1–3 worker slots.');
+      ensure(
+        allowSameProject === undefined || typeof allowSameProject === 'boolean',
+        'Confirm whether the queued tasks are independent.',
+      );
+      ensure(limit > 1 || !allowSameProject, 'Select two or three slots for independent runs.');
+      if (this.engine.active || this.engine.parked?.size) {
+        const current = this.engine.parallelLimit || 1;
+        const same = this.engine.allowSameProject === true;
+        ensure(
+          !this.items.length &&
+            (!same || allowSameProject) &&
+            (limit > current || (limit === current && !same && allowSameProject)),
+          'While work is active, only increase capacity with an empty, paused queue. Finish active work to reduce it.',
+        );
+      }
+      this.engine.parallelLimit = limit;
+      this.engine.allowSameProject = allowSameProject === true;
+    } else if (action === 'start') {
       ensure(this.items.length, 'Nothing is queued.');
       if (entries !== undefined)
         ensure(
@@ -235,8 +325,13 @@ export class Operations {
       const index = this.items.findIndex((i) => i.id === id);
       ensure(index >= 0, 'Queue entry no longer exists.');
       const item = this.items[index];
-      if (action === 'remove') this.items.splice(index, 1);
-      else if (action === 'first') {
+      if (action === 'remove') {
+        ensure(
+          !this.items.some((i) => i.plan?.after === id),
+          'Remove dependent steps first, starting at the end.',
+        );
+        this.items.splice(index, 1);
+      } else if (action === 'first') {
         this.items.splice(index, 1);
         this.items.unshift(item);
       } else if (action === 'run') {

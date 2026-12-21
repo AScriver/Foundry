@@ -1,0 +1,127 @@
+.plan-step,
+.plan-summary {
+  padding: 14px;
+  background: #1b1c22;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 10px;
+  overflow-wrap: anywhere;
+}
+.plan-summary code {
+  color: #bec6da;
+  font-size: 12px;
+  white-space: normal;
+}
+.plan-summary .risk {
+  color: var(--red);
+}
+.plan-summary svg,
+.plan-step strong,
+.queue-plan b {
+  color: var(--orange);
+}
+.plan-import,
+.queue-capacity,
+.queue-plan,
+.queue-capacity label {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+.plan-import {
+  align-items: flex-end;
+}
+.plan-import .field {
+  flex: 1 1 270px;
+}
+.queue-capacity {
+  margin-bottom: 16px;
+}
+.queue-capacity label {
+  white-space: nowrap;
+  font-size: 13px;
+}
+.queue-capacity select {
+  width: 70px;
+  height: 34px;
+  padding-block: 4px;
+}
+.queue-independent {
+  flex: 1 1 100%;
+  display: grid;
+  gap: 6px;
+  padding: 12px;
+  border-left: 2px solid var(--orange);
+  background: var(--panel);
+}
+.queue-independent label {
+  white-space: normal;
+  flex-wrap: nowrap;
+}
+.queue-independent input {
+  flex: none;
+  width: 16px;
+  height: 16px;
+  accent-color: var(--orange);
+}
+.queue-plan {
+  font-family: var(--mono);
+  font-size: 12px;
+  margin: 10px 0;
+}
+.queue-source {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 6px;
+  overflow-wrap: anywhere;
+}
+.queue-source pre {
+  white-space: pre-wrap;
+}
+.queue-workers {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 300px), 1fr));
+  margin-bottom: 18px;
+  gap: 12px;
+}
+.queue-workers .queue-worker {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  height: auto;
+  padding: 16px;
+  text-align: left;
+  gap: 10px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.queue-worker .row {
+  flex-wrap: wrap;
+  font: 12px var(--mono);
+  color: #bec6da;
+}
+.queue-worker b,
+.queue-worker small {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+}
+.queue-worker progress {
+  width: 100%;
+  height: 5px;
+  accent-color: var(--orange);
+}
+.queue-active + .queue-active {
+  margin-left: 6px;
+}
+@media (max-width: 650px) {
+  .plan-step .row {
+    flex-wrap: wrap;
+  }
+  .queue-active + .queue-active {
+    margin-left: 0;
+  }
+}

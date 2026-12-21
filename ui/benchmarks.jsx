@@ -12,6 +12,7 @@ import {
 } from 'lucide-react';
 import { benchmarkPair, caseFromRun, caseLimit, validateCases } from '../shared/benchmarks.mjs';
 import { api, Dialog, Field, IconButton, Info, Problem, stamp, Toggle, uid } from './common';
+import { Preflight } from './preflight';
 import './benchmarks.css';
 
 function CaseEditor({ item, factory, existing, prior, submit, remove, close }) {
@@ -73,6 +74,7 @@ function Comparison({ item, factory, close, enqueuePair }) {
   const [mode, setMode] = useState('live'),
     [confirmed, confirm] = useState(false);
   const [pair, setPair] = useState(null),
+    [reports, setReports] = useState({}),
     [error, problem] = useState(''),
     [reload, refresh] = useState(0);
   useEffect(() => {
@@ -118,6 +120,7 @@ function Comparison({ item, factory, close, enqueuePair }) {
 
   function reset() {
     confirm(false);
+    setReports({});
     setPair(null);
     problem('');
   }
@@ -125,16 +128,27 @@ function Comparison({ item, factory, close, enqueuePair }) {
     reset();
     setChosen(chosen.map((v, i) => (i === index ? revision : v)));
   }
+  const needsChecks = pair?.sides.some((side) => side.needsBaseline);
+  const mismatch = reports[0]?.revision && reports[1]?.revision && reports[0].revision !== reports[1].revision;
+  const ready = pair && !mismatch && pair.sides.every((side, index) => {
+    const report = reports[index];
+    return !side.needsBaseline ||
+      (report?.ok && report.revision && report.baselineId && report.baseline?.status === 'passed');
+  });
   return (
     <Dialog
       wide
       title="Compare two versions"
       subtitle={factory.name + ' · ' + item.name}
       close={close}
-      disabled={!pair || !confirmed}
+      disabled={!ready || !confirmed}
       saveLabel="Queue both tasks"
       onSave={async () => {
-        if (pair && confirmed) await enqueuePair(pair.payload);
+        if (!ready || !confirmed) return;
+        const payload = { ...pair.payload };
+        if (needsChecks) payload.baselineIds = pair.sides.map((_, index) => reports[index]?.baselineId || null);
+        confirm(false);
+        await enqueuePair(payload);
       }}
     >
       <details className="case-copy">
@@ -248,16 +262,31 @@ function Comparison({ item, factory, close, enqueuePair }) {
                   toward live comparisons.
                 </Info>
               )}
-              <Toggle
-                value={confirmed}
-                set={confirm}
-                label={'Add two ' + (mode === 'live' ? 'live tasks' : 'previews') + ' to the paused queue'}
-                hint={
-                  mode === 'live'
-                    ? 'Nothing runs on enqueue. Starting the queue later can use Codex and execute project checks twice.'
-                    : 'Nothing starts until you run the queue.'
-                }
-              />
+              {pair.sides.map((side, index) => side.needsBaseline && (
+                <section key={chosen[index]} aria-label={'Verify v' + chosen[index]}>
+                  <strong>{index ? 'B' : 'A'} · v{chosen[index]} · Required baseline</strong>
+                  <Preflight
+                    factory={side.factory}
+                    onResult={(report) => {
+                      confirm(false);
+                      setReports((current) => ({ ...current, [index]: report }));
+                    }}
+                  />
+                </section>
+              ))}
+              {mismatch && <Problem message="The versions resolve to different commits. Scan matching refs." />}
+              {ready && (
+                <Toggle
+                  value={confirmed}
+                  set={confirm}
+                  label={'Add two ' + (mode === 'live' ? 'live tasks' : 'previews') + ' to the paused queue'}
+                  hint={
+                    mode === 'live'
+                      ? 'Nothing runs on enqueue. Starting the queue later can use Codex and execute project checks twice.'
+                      : 'Nothing starts until you run the queue.'
+                  }
+                />
+              )}
             </>
           )}
         </>
@@ -296,7 +325,7 @@ export function Cases({ config, factory, save, close, prior, enqueuePair, useCas
   }
   if (comparison)
     return (
-      <Comparison item={comparison} factory={factory} close={() => compare(null)} enqueuePair={enqueuePair} />
+      <Comparison key={factory.id} item={comparison} factory={factory} close={() => compare(null)} enqueuePair={enqueuePair} />
     );
   return (
     <Dialog

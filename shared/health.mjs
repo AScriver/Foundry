@@ -1,4 +1,4 @@
-import { allNodes, checks, scenarioLabel, verifiedPatch } from './blueprint.mjs';
+import { allNodes, checks, scenarioLabel, verifiedPatch, verifiedProject } from './blueprint.mjs';
 import { edgesFor, graphIssues, incomingFor } from './graph.mjs';
 
 // A route is a scheduler outcome, not a single path: parallel siblings
@@ -59,6 +59,15 @@ function evidence(node, result, run) {
   const row = { title: node.name, gap: status === 'failed', skipped: status === 'skipped' };
   if (run.mode === 'preview')
     return { ...row, detail: 'Preview · ' + (status || 'pending') + ' · unverified' };
+  if (run.mode === 'live' && node.type === 'gate' && run.factory.verification) {
+    if (result?.verificationError) return { ...row, gap: true, detail: 'Project verification failed · ' + result.verificationError };
+    const proof = result?.projectVerification;
+    if (result?.patchId === run.checkpoint && ['waiting', 'completed'].includes(status) &&
+        verifiedProject(proof, run.factory.verification, run.checkpoint, run.sourceRevision))
+      return { ...row, detail: status + ' · ' + proof.tests + ' project tests passed · ' + proof.skipped + ' skipped' +
+        (proof.runtime ? ' · ' + proof.runtime.tests + ' runtime checks' : '') };
+    return { ...row, unverified: true, detail: (status || 'No result') + ' · project verification unverified' };
+  }
   if (run.mode === 'live' && node.type === 'gate' && run.factory.fullVerification) {
     if (result?.verificationError) return { ...row, gap: true, detail: 'Full verification failed · ' + result.verificationError };
     if (result?.patchId && run.sourceRevision && verifiedPatch(result.verification, result.patchId, run.sourceRevision)
@@ -97,6 +106,8 @@ export function factoryHealth({ factory, agents, cli, run }) {
   const writer = (node) => node.type === 'agent' && role(node)?.access === 'workspace-write';
   add('Wiring', issues.join(' ') || 'Valid graph', { kind: 'wiring' }, !!issues.length);
   add('Source', factory.source ? 'Local Git · ' + factory.source + ' · ' + (factory.ref || 'HEAD') : 'Bundled example', settings);
+  if (factory.scope?.length) add('Snapshot scope', factory.scope.join(' · '), settings);
+  if (factory.guards?.length) add('Architecture', factory.guards.length + ' rules on added lines', settings);
   add('Environment', run ? (run.sourceRevision ? 'Snapshot · ' + run.sourceRevision : 'Snapshot unverified')
     : (cli?.available ? 'CLI detected' : 'CLI unavailable or unverified') + ' · workspace unverified · scan in Factory settings',
     settings, !run && !cli?.available);
@@ -122,7 +133,13 @@ export function factoryHealth({ factory, agents, cli, run }) {
       const tests = python || configured.includes('tests') || (!factory.source && configured.includes('scenario'));
       const gate = after.find(n => n.type === 'gate');
       const full = factory.fullVerification && gate;
+      const profile = factory.verification && gate;
+      const proof = profile && run?.results?.[gate.id]?.projectVerification;
       const coverage = !last ? 'Read-only · no patch tests required' : docs ? 'Docs only · code tests exempt'
+        : profile ? 'Project tests · ' + factory.verification.kind + (run
+          ? verifiedProject(proof, factory.verification, run.checkpoint, run.sourceRevision)
+            ? ' · ' + proof.tests + ' passed' : ' · unverified'
+          : ' · required at ' + gate.name)
         : python ? 'Python ' + python + ' configured · ' + (run ? 'coverage unverified' : 'not run')
         : tests ? 'Tests configured' : full ? 'Full verification configured at ' + gate.name
         : configured.includes('command') ? 'Custom command configured · test coverage unknown'
@@ -131,7 +148,7 @@ export function factoryHealth({ factory, agents, cli, run }) {
         : n.checks?.map(c => checks[c]?.[0]).join(', ') || 'no checks'));
       const custom = suites.find(n => n.type === 'check' && n.checks?.includes('command'));
       const check = custom || suites.find(n => n.type === 'check');
-      const missing = !!last && !docs && !tests && !full;
+      const missing = !!last && !docs && !tests && !full && !profile;
       const finding = custom ? 'Custom command · Test coverage unknown' : 'Missing tests';
       add(missing ? [check?.name || last.name, finding, title].join(' · ') : title,
         [coverage, ...names].join(' · '), edit(check), missing, missing ? settings : undefined);

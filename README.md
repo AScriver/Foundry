@@ -30,7 +30,7 @@ You can also double-click **Start Foundry.cmd**. Both launchers open [Foundry in
 ## Connect a repository
 
 > [!IMPORTANT]
-> Select the **Git root**, not a project subfolder. The entire selected commit must fit within **10,000 regular files and 64 MiB**. Symlinks and submodules are unsupported. **Change scope** restricts the patch, not the snapshot size.
+> Select the **Git root**, even for a single application in a monorepo. Use **Snapshot scope** to include just the application, tests and shared build inputs. The selected files must fit within **50,000 regular files and 512 MiB**. No symlinks or submodules. [See the .NET web project example](docs/project-verification.md#example-aspnet-core-in-a-monorepo).
 
 Open the factory name menu and select **New factory**. Choose a starting point:
 
@@ -42,22 +42,26 @@ Open the factory name menu and select **New factory**. Choose a starting point:
 
 1. Choose **Local Git project**. Enter the absolute repository path and a local branch, tag, commit ID or `HEAD`.
 2. Select **Scan project**. Review the suggested checks and choose tests that exercise your application. The scan does not run project code or install dependencies.
-3. Select **Create factory**. Open **Run factory**, enter a brief and acceptance criteria, then use **Run baseline** to check the unchanged commit before starting a live run.
+3. For changes that need writable build outputs, configure **Project verification** for .NET or Node.js. These optional profiles run trusted code **on your computer, outside the agent sandbox**. You confirm the baseline and reviewed patch separately.
+4. Select **Create factory**. Open **Run factory**, enter a brief and acceptance criteria, then select **Scan project → Run baseline** to test the unchanged commit. A passing baseline is required for live work with a verification profile.
 
 Foundry works in a separate snapshot. Uncommitted edits and untracked files stay in your checkout. Approval does not merge or deploy anything. For an approved patch, **Deliver → Create local branch** creates a new branch without switching your checkout. Opening a draft pull request is a separate, optional GitHub action.
 
 ## Operating a factory
 
 - **[Design the workflow](docs/operator-guide.md#design-the-workflow)** — assign agents, connect branches and see which routes lack checks.
-- **[Verify changes](docs/operator-guide.md#verify-changes)** — restrict changed paths, validate JSON and configure project commands.
-- **[Run and recover](docs/operator-guide.md#run-and-recover)** — queue tasks, limit retries and resume interrupted work.
+- **[Verify changes](docs/operator-guide.md#verify-changes)** — restrict changed paths, enforce architecture rules and validate JSON.
+- **[Test the application](docs/project-verification.md)** — restore dependencies, run tests and check HTTP responses or browser behavior.
+- **[Plan work](docs/operator-guide.md#plan-work)** — split a large feature into dependent steps or run independent changes in parallel.
+- **[Run and recover](docs/operator-guide.md#run-and-recover)** — schedule tasks, limit retries and resume interrupted work.
 - **[Review results](docs/operator-guide.md#review-results)** — inspect evidence, deliver patches and compare workflow revisions.
+- **[Improve a project](docs/operator-guide.md#improve-a-project)** — investigate recurring faults and verify that a regression test catches the original failure.
 
 ## Data and privacy
 
 The server listens on the loopback interface only. Codex can still send project context to your configured provider. Use trusted repositories and keep credentials out of tracked files, task briefs and command arguments.
 
-Foundry stores settings, prompts, run history, snapshots and artifacts in plaintext under `.local/`. Git ignores that directory. Cloning the repository gives you the starter workflow, not another operator’s data.
+Foundry stores settings, prompts, run history, snapshots, [project signals](docs/operator-guide.md#import-project-signals) and artifacts in plaintext under `.local/`. Screenshots can include visible page data. Use synthetic fixtures. Git ignores that directory. Cloning the repository gives you the starter workflow, not another operator’s data.
 
 ## Development
 
@@ -69,6 +73,9 @@ npm run build
 npm test
 ```
 
-Run `npm start` if the server is stopped, or reload the browser after rebuilding. To include the Windows sandbox integration tests, set `$env:FOUNDRY_TEST_SANDBOX = '1'` before running `npm test`. The tests do not request live model inference.
+Run `npm start` if the server is stopped, or reload the browser after rebuilding. Tests do not request live model inference. For additional integration coverage, set either variable before running `npm test`:
+
+- `$env:FOUNDRY_TEST_SANDBOX = '1'` — Windows Codex sandbox checks.
+- `$env:FOUNDRY_TEST_BROWSER = '1'` — managed Chromium checks after [browser setup](docs/project-verification.md#optional-browser-setup).
 
 [Architecture and design rationale](FACTORY-DESIGN.md) · [Third-party notices](THIRD-PARTY.md)
