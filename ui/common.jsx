@@ -57,7 +57,7 @@ export function Status({ status, short }) {
     skipped: ['Skipped', CircleDot],
     revised: ['Changes requested', CircleDot],
     queued: ['Queued', Clock],
-    configured: ['Configured', null],
+    configured: ['Wiring valid', null],
   }[status] || ['Ready', null];
   return (
     <span className={'status ' + (status || 'ready')} title={label}>

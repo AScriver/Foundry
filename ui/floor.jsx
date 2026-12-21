@@ -37,6 +37,7 @@ import { edgesFor, graphIssues } from '../shared/graph.mjs';
 import { colors, Sprite } from './sprites';
 import { IconButton, Status, time, active, fileLink, Dialog } from './common';
 import { RoutingDialog, ConnectionDialog, WireLayer, suggestedWire } from './connections';
+import { factoryHealth } from '../shared/health.mjs';
 import { Health } from './health';
 import './designer.css';
 
@@ -112,6 +113,7 @@ function Diverter() {
 
 function Machine({
   point,
+  warning,
   agents,
   state,
   view,
@@ -178,10 +180,13 @@ function Machine({
     >
       <button
         type="button"
-        className={'machine ' + (current || '')}
+        className={'machine ' + (current || '') + (warning ? ' health-warning' : '')}
         data-node={n.id}
         aria-label={(view ? 'Inspect ' : 'Configure ') + n.name}
-        title={n.name + ' · ' + sub + (view ? '' : ' · Drag to place, click to configure')}
+        title={
+          (warning ? warning + '\n' : '') +
+          n.name + ' · ' + sub + (view ? '' : ' · Drag to place, click to configure')
+        }
         onClick={pending ? () => connect(n.id, pending.side === 'out' ? 'in' : 'out') : configure}
       >
         <div className="machine-head">
@@ -199,6 +204,7 @@ function Machine({
         </div>
         <div className="art">
           {n.type === 'condition' ? <Diverter /> : <Sprite id={id} size={Math.min(114, w - 22)} />}
+          {warning && <span className="health-badge" aria-hidden="true">!</span>}
         </div>
         <b>{n.name}</b>
         <small>{label}</small>
@@ -336,6 +342,18 @@ export function Floor({ factory, agents, run, open, onChange, cli }) {
     manual = factory.edges !== undefined;
   const edges = useMemo(() => edgesFor(factory), [factory]),
     feedback = repairLinks(factory, run);
+  const health = useMemo(() => factoryHealth({ factory, agents, cli, run }), [factory, agents, cli, run]);
+  const machineWarnings = useMemo(() => {
+    const warnings = new Map();
+    if (run) return warnings;
+    for (const { action, title, detail } of health.findings) {
+      const id = action?.node?.id;
+      if (id == null) continue;
+      const message = title + ': ' + detail;
+      warnings.set(id, warnings.has(id) ? warnings.get(id) + '\n' + message : message);
+    }
+    return warnings;
+  }, [health, run]);
   const issues = useMemo(() => {
     if (run) return [];
     const warnings = layers.filter((l) => !l.nodes.length).map((l) => l.name + ' has no nodes.');
@@ -621,6 +639,7 @@ export function Floor({ factory, agents, run, open, onChange, cli }) {
             <Machine
               key={point.node.id}
               point={point}
+              warning={machineWarnings.get(point.node.id)}
               agents={agents}
               state={run?.results[point.node.id]}
               view={!!run}
@@ -677,7 +696,7 @@ export function Floor({ factory, agents, run, open, onChange, cli }) {
         <IconButton label="Fit to view" icon={Scan} onClick={() => setView(geo.fit)} />
       </div>
       <div className="tools manage">
-        <Health factory={factory} agents={agents} cli={cli} run={run} open={open} wiring={wiring} />
+        <Health health={health} run={run} open={open} wiring={wiring} />
         <i />
         {!run && shifted && <IconButton icon={RotateCcw} label="Reset layout" onClick={resetLayout} />}
         <button

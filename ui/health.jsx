@@ -1,12 +1,10 @@
-import { useMemo, useState } from 'react';
+import { useState } from 'react';
 import { createPortal } from 'react-dom';
-import { factoryHealth } from '../shared/health.mjs';
 import { Dialog } from './common';
 
 const actions = { wiring: 'Wiring', factory: 'Factory settings', node: 'Edit node' };
 
-export function Health({ factory, agents, cli, run, open, wiring }) {
-  const health = useMemo(() => factoryHealth({ factory, agents, cli, run }), [factory, agents, cli, run]);
+export function Health({ health, run, open, wiring }) {
   const [visible, setVisible] = useState(false);
   function follow(action) {
     setVisible(false);
