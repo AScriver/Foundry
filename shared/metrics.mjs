@@ -1,4 +1,20 @@
 const finite = Number.isFinite;
+export const validTokens = (value) => Number.isSafeInteger(value) && value >= 0;
+
+export function rejectedBeforeDispatch(step) {
+  // Older checkpoints only recorded the budget error and lack of a prompt.
+  return step.budgetRejected === true || (!step.prompt && step.error?.startsWith('Token budget reached.'));
+}
+
+export function cleanUsage(raw) {
+  if (!raw) return undefined;
+  const field = (value) => validTokens(value) ? value : null;
+  return {
+    input_tokens: field(raw.input_tokens),
+    output_tokens: field(raw.output_tokens),
+    cached_input_tokens: field(raw.cached_input_tokens),
+  };
+}
 const count = (n) => (Number.isSafeInteger(n) && n >= 0 ? n : 0);
 const sum = (list, read) => list.reduce((total, item) => total + read(item), 0);
 const span = (from, to) => {
@@ -55,7 +71,8 @@ export function summarizeRun(r) {
     missingUsage = 0,
     measured = 0,
     tokens = 0,
-    cached = 0;
+    missingCache = 0,
+    cached = null;
   for (const node of r.factory.layers.flatMap((layer) => layer.nodes)) {
     const attempts = [];
     const final = r.results?.[node.id];
@@ -87,16 +104,20 @@ export function summarizeRun(r) {
         );
       }
       const attempt = { status: step.status, ms: span(step.started, step.finished) };
-      if (step.usage && finite(step.usage.input_tokens) && finite(step.usage.output_tokens)) {
-        const total = count(step.usage.input_tokens) + count(step.usage.output_tokens);
-        tokens += total;
-        cached += count(step.usage.cached_input_tokens);
-        measured++;
-        if (node.type === 'agent' && r.mode === 'live') {
-          attempt.tokens = total;
-          if (finite(step.usage.cached_input_tokens)) attempt.cached = count(step.usage.cached_input_tokens);
-        }
-      } else if (node.type === 'agent') missingUsage++;
+      if (node.type === 'agent' && rejectedBeforeDispatch(step)) {
+        attempt.budgetRejected = true;
+      } else if (node.type === 'agent' && r.mode === 'live') {
+        const usage = cleanUsage(step.usage);
+        if (usage?.input_tokens != null && usage.output_tokens != null) {
+          attempt.tokens = usage.input_tokens + usage.output_tokens;
+          tokens += attempt.tokens;
+          measured++;
+        } else missingUsage++;
+        if (usage?.cached_input_tokens != null) {
+          attempt.cached = usage.cached_input_tokens;
+          cached = (cached ?? 0) + attempt.cached;
+        } else missingCache++;
+      }
       if (step.status === 'failed')
         attempt.reason = ['regression', 'existing', 'environment'].includes(step.failureClass)
           ? step.failureClass
@@ -160,8 +181,9 @@ export function summarizeRun(r) {
     elapsedMs,
     waitMs,
     workMs: waitMs === null ? null : elapsedMs - waitMs,
-    tokens: r.mode !== 'live' || (!measured && !r.tokensUsed) ? null : count(r.tokensUsed ?? tokens),
-    cached: r.mode === 'live' ? cached : 0,
+    tokens: measured ? tokens : null,
+    cached,
+    cachePartial: missingCache > 0,
     partial: r.mode === 'live' && missingUsage > 0,
   };
 }
@@ -217,6 +239,8 @@ function rankAgentUsage(runs) {
   for (const run of runs) {
     for (const node of run.nodes) {
       if (node.type !== 'agent') continue;
+      const dispatched = node.attempts.filter((attempt) => !attempt.budgetRejected);
+      if (!dispatched.length) continue;
       const key = JSON.stringify([run.factoryId, node.id]);
       if (!groups.has(key))
         groups.set(key, {
@@ -231,16 +255,20 @@ function rankAgentUsage(runs) {
           tokens: null,
           cached: null,
           partial: false,
+          cachePartial: false,
         });
       const row = groups.get(key);
-      for (const attempt of node.attempts) {
+      for (const attempt of dispatched) {
         row.attempts++;
-        if (!finite(attempt.cached)) row.partial = true;
-        if (!finite(attempt.tokens)) continue;
+        if (finite(attempt.cached)) row.cached = (row.cached ?? 0) + attempt.cached;
+        else row.cachePartial = row.partial = true;
+        if (!finite(attempt.tokens)) {
+          row.partial = true;
+          continue;
+        }
         if (!row.measured) row.runId = run.id;
         row.measured++;
         row.tokens = (row.tokens ?? 0) + attempt.tokens;
-        if (finite(attempt.cached)) row.cached = (row.cached ?? 0) + attempt.cached;
       }
     }
   }
@@ -274,7 +302,8 @@ export function analyzeRuns(records, mode = 'live', factoryId = '') {
     elapsedMs: median(runs.map((r) => r.elapsedMs)),
     timed: runs.filter((r) => finite(r.workMs)).length,
     tokens: measured.length ? sum(measured, (r) => r.tokens) : null,
-    cached: sum(measured, (r) => r.cached),
+    cached: runs.some((r) => finite(r.cached)) ? sum(runs, (r) => r.cached ?? 0) : null,
+    cachePartial: runs.some((r) => r.cachePartial),
     incomplete: runs.filter((r) => r.partial).length,
   };
 }

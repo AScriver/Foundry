@@ -376,6 +376,10 @@ export function validateConfig(config) {
     );
     ensure(efforts.includes(a.effort), 'Unknown reasoning effort.');
     ensure(
+      a.maxCommands === undefined || (Number.isInteger(a.maxCommands) && a.maxCommands >= 0 && a.maxCommands <= 200),
+      'Set maxCommands to an integer between 0 and 200.',
+    );
+    ensure(
       Number.isInteger(a.timeout) && a.timeout >= 30 && a.timeout <= 3600,
       'Timeout must be 30–3600 seconds.',
     );

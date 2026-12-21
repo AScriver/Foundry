@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { Plus, CopyPlus, Check, ChevronRight, Download, ExternalLink, Terminal, Search } from 'lucide-react';
 import { allNodes, byId } from '../shared/blueprint.mjs';
+import { validTokens } from '../shared/metrics.mjs';
 import { Dialog, Info, IconButton, Field, Status, stamp, time, duration, Problem, fileLink } from './common';
 import { FilesPanel, nodeInfo } from './floor';
 import { colors, Sprite } from './sprites';
@@ -118,6 +119,8 @@ export function Runs({ history, select }) {
     </main>
   );
 }
+const tokenLabel = (value) => validTokens(value) ? value.toLocaleString() : 'unknown';
+
 function Attempt({ result, latest = true }) {
   if (!result) return null;
   const ms = Date.parse(result.finished) - Date.parse(result.started);
@@ -127,10 +130,13 @@ function Attempt({ result, latest = true }) {
         {Number.isFinite(ms) && <code>{duration(ms)}</code>}
         {result.outputName && <code>Output · {result.outputName}</code>}
         {result.branch && <code>Route · {result.branch}</code>}
-        {result.usage && (
+        {result.commandsUsed != null && (
+          <code>Commands · {result.commandsUsed} / {result.maxCommands || 'off'}</code>
+        )}
+        {(result.usage || result.prompt) && (
           <code>
-            {result.usage.input_tokens?.toLocaleString()} in · {result.usage.output_tokens?.toLocaleString()} out ·{' '}
-            {result.usage.cached_input_tokens?.toLocaleString() || 0} cached
+            {tokenLabel(result.usage?.input_tokens)} in · {tokenLabel(result.usage?.output_tokens)} out ·{' '}
+            {tokenLabel(result.usage?.cached_input_tokens)} cached
           </code>
         )}
       </div>
@@ -394,9 +400,9 @@ export function Details({ run, open, close, node, file, onDecision, gate: review
       <div className="input-badges">
         <code>v{run.revision}</code>
         <code>{run.sourceRevision?.slice(0, 12) || run.mode}</code>
-        {run.tokensUsed != null && (
+        {run.mode === 'live' && (
           <code>
-            {run.tokensUsed.toLocaleString()}
+            {tokenLabel(run.tokensUsed)}{run.usagePartial && run.tokensUsed != null ? ' (partial)' : ''}
             {run.factory.tokenBudget ? ' / ' + run.factory.tokenBudget.toLocaleString() : ''} tokens
           </code>
         )}

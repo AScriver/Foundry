@@ -22,6 +22,7 @@ import {
   validText,
 } from '../shared/blueprint.mjs';
 import { edgesFor, incomingFor } from '../shared/graph.mjs';
+import { cleanUsage, rejectedBeforeDispatch } from '../shared/metrics.mjs';
 import { prepareWorkspace, runCheck, createPatch } from './workspace.mjs';
 import { runCodex } from './codex.mjs';
 import { classifyCheck } from './baselines.mjs';
@@ -39,7 +40,32 @@ const resumable = ['interrupted', 'failed', 'rejected'];
 const clip = (value, size = 6000) => (value.length <= size ? value : value.slice(0, size) + '\n… [truncated]');
 const digest = (patch) => createHash('sha256').update(patch).digest('hex');
 const elapsed = (start) => (start ? Math.max(0, Date.now() - Date.parse(start)) : 0);
-const spend = (usage) => (usage?.input_tokens || 0) + (usage?.output_tokens || 0);
+
+function accountAttempt(r, step) {
+  step.usage = cleanUsage(step.usage);
+  if (step.usage?.input_tokens == null || step.usage.output_tokens == null) r.usagePartial = true;
+  else r.tokensUsed = (r.tokensUsed ?? 0) + step.usage.input_tokens + step.usage.output_tokens;
+}
+
+// Older checkpoints may predate usagePartial. Include attempts displaced by
+// repairs, even if the replacement node hasn't been dispatched yet.
+function reconcileUsage(r) {
+  if (r.mode !== 'live') return;
+  r.tokensUsed = null;
+  for (const node of r.factory.layers.flatMap((layer) => layer.nodes)) {
+    if (node.type !== 'agent') continue;
+    const latest = r.results[node.id] ?? r.invalidated?.[node.id];
+    for (let step = latest; step; step = step.previous) {
+      if (step.status === 'skipped' || rejectedBeforeDispatch(step)) continue;
+      accountAttempt(r, step);
+    }
+  }
+}
+
+function checkUsage(r) {
+  if (r.factory.tokenBudget && r.usagePartial)
+    throw Object.assign(new Error('Incomplete token usage; cannot enforce this budget.'), { budget: true });
+}
 const badge = (r) => ({
   id: r.id,
   status: r.status,
@@ -54,6 +80,7 @@ const badge = (r) => ({
   sourceRevision: r.sourceRevision,
   revision: r.revision,
   tokensUsed: r.tokensUsed,
+  usagePartial: r.usagePartial,
   repairs: r.repairs,
   retryCount: r.retryCount,
   resumed: r.resumed,
@@ -67,7 +94,7 @@ function endPause(r) {
 }
 function executionState() {
   return {
-    tokensUsed: 0,
+    tokensUsed: null,
     repairs: 0,
     retryCount: 0,
     idleMs: 0,
@@ -108,6 +135,7 @@ export class FactoryEngine {
       const path = join(root, 'runs', id, 'run.json');
       if (!existsSync(path)) continue;
       const r = read(path);
+      reconcileUsage(r);
       if (ongoing.includes(r.status)) {
         endPause(r);
         r.status = 'interrupted';
@@ -145,7 +173,9 @@ export class FactoryEngine {
     if (this.active?.r.id === id) return this.active.r;
     if (this.parked.has(id)) return this.parked.get(id).r;
     ensure(byId(this.history, id), 'Unknown run.');
-    return read(join(this.root, 'runs', id, 'run.json'));
+    const saved = read(join(this.root, 'runs', id, 'run.json'));
+    reconcileUsage(saved);
+    return saved;
   }
   artifact(id, kind) {
     const r = this.get(id);
@@ -479,6 +509,7 @@ class Job {
     try {
       let i = retryStep ?? 0;
       if (retryStep !== undefined) {
+        checkUsage(r);
         this.log('Engine', 'Resuming frozen revision ' + r.revision + ' at ' + this.layers[i].name + '.');
         if (r.mode === 'live' && r.checkpoint) {
           const current = digest(await this.s.createPatch(this.cwd, this.signal));
@@ -673,6 +704,7 @@ class Job {
   }
 
   requireDelivery() {
+    checkUsage(this.r);
     const r = this.r;
     for (const node of this.nodes) {
       const result = r.results[node.id];
@@ -728,7 +760,13 @@ class Job {
     const limit = r.factory.tokenBudget || 0;
     const blocked = () =>
       Object.assign(new Error('Token budget reached. No further Codex calls will start.'), { budget: true });
-    if (limit && r.tokensUsed >= limit) throw blocked();
+    if (limit && (r.usagePartial || r.tokensUsed >= limit)) {
+      result.budgetRejected = true;
+      checkUsage(r);
+      throw blocked();
+    }
+    result.maxCommands = agent.maxCommands ?? 0;
+    result.commandsUsed = 0;
     if (this.isWriter(n)) {
       delete r.approval;
       delete r.checkpoint;
@@ -745,6 +783,8 @@ class Job {
       agent.access === 'read-only'
         ? 'Inspect only. Do not change files.'
         : 'Edit only the files required by this task. Leave changes in the working tree.',
+      'Batch related searches and read focused source and test ranges together. Bound output, avoid rereading files and generated bundles, and reserve commands for verification.',
+      result.maxCommands ? `Workspace command limit: ${result.maxCommands} per attempt. File edits do not count.` : '',
       agent.prompt,
       n.instructions,
       r.factory.lessons?.length ? 'Operator-approved guidance:\n' + r.factory.lessons.join('\n') : '',
@@ -760,7 +800,17 @@ class Job {
       .join('\n\n');
     result.prompt = prompt;
     this.update();
-    const response = await this.s.runCodex({
+    const recordUsage = (telemetry) => {
+      if (Number.isSafeInteger(telemetry?.commandsUsed))
+        result.commandsUsed = Math.max(result.commandsUsed, telemetry.commandsUsed);
+      result.usage = telemetry?.usage;
+      accountAttempt(r, result);
+    };
+    const job = {
+      maxCommands: result.maxCommands,
+      onCommand: (count) => {
+        result.commandsUsed = count;
+      },
       cwd: this.cwd,
       prompt,
       access: agent.access,
@@ -771,12 +821,17 @@ class Job {
       onEvent: (message) => {
         if (!this.signal.aborted && result.status === 'running') log(message);
       },
-    });
-    result.usage = response.usage;
+    };
+    let response;
+    try {
+      response = await this.s.runCodex(job);
+    } catch (error) {
+      recordUsage(error);
+      throw error;
+    }
+    recordUsage(response);
     result.text = clip(response.text, 20000);
-    r.tokensUsed += spend(result.usage);
-    if (limit && !result.usage)
-      throw Object.assign(new Error('No token usage was reported; cannot enforce this budget.'), { budget: true });
+    checkUsage(r);
     if (limit && r.tokensUsed > limit) throw blocked();
     if (n.review) {
       const verdict = response.text
@@ -867,6 +922,7 @@ class Job {
       decisions: r.decisions,
       repairs: r.repairs,
       tokensUsed: r.tokensUsed,
+      usagePartial: r.usagePartial,
       retries: r.retries,
       patchId: result.patchId,
       steps: r.factory.layers.slice(0, r.step).flatMap((l) =>

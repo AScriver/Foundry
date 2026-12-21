@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
-import { cp, mkdtemp, realpath, rm } from 'node:fs/promises';
+import { cp, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { FactoryEngine } from '../server/engine.mjs';
 import { defaultConfig } from '../shared/blueprint.mjs';
+import { analyzeRuns, summarizeRun } from '../shared/metrics.mjs';
 
 // Exercise the real scheduler, events, configuration and disk persistence, but
 // never invoke Codex, git, a project script, or the production data directory.
@@ -567,6 +568,93 @@ test('mandatory approval checks the actual path after a writer, not only a gate 
   assert.throws(() => engine.artifact(run.id, 'report'));
 });
 
+test('agent command limit validates optional integer range', async (t) => {
+  const { engine } = await fixture(t);
+  for (const maxCommands of [-1, 201, 1.5, '1', null, true, 0, 1, 200]) {
+    const cfg = structuredClone(engine.config);
+    cfg.agents[0].maxCommands = maxCommands;
+    if ([0, 1, 200].includes(maxCommands)) engine.save(cfg);
+    else assert.throws(() => engine.save(cfg), /maxCommands/);
+  }
+});
+
+test('partial usage blocks budgeted progression, handoff and retry; command evidence survives', async (t) => {
+  let calls = 0;
+  const { engine, request } = await fixture(t, {
+    runCodex: async (job) => {
+      calls++;
+      assert.equal(job.maxCommands, 3);
+      assert.match(job.prompt, /command limit: 3/);
+      job.onCommand(1);
+      return { text: 'PASS', usage: { input_tokens: 0, output_tokens: '5', private: 'Secret' } };
+    },
+  });
+  const cfg = structuredClone(engine.config);
+  cfg.factories[0].tokenBudget = 10;
+  for (const agent of cfg.agents) agent.maxCommands = 3;
+  const { revision } = engine.save(cfg);
+  const run = engine.start({ ...request, revision });
+  await until(run, 'failed');
+  const result = run.results.planJob;
+  assert.equal(result.commandsUsed, 1);
+  assert.equal(result.maxCommands, 3);
+  assert.deepEqual(result.usage, { input_tokens: 0, output_tokens: null, cached_input_tokens: null });
+  assert.match(result.error, /budget/);
+  assert.equal(run.tokensUsed, null);
+  assert.throws(() => engine.artifact(run.id, 'report'));
+  await until(engine.retry(run.id), 'failed');
+  assert.equal(calls, 1);
+});
+
+test('budgeted retry checks persisted previous attempts even without a usagePartial flag', async (t) => {
+  let calls = 0;
+  const { engine, request, reopen } = await fixture(t, {
+    runCodex: async () => {
+      calls++;
+      throw new Error('Worker failed');
+    },
+  });
+  const cfg = structuredClone(engine.config);
+  cfg.factories[0].tokenBudget = 10;
+  const { revision } = engine.save(cfg);
+  const run = engine.start({ ...request, revision });
+  await until(run, 'failed');
+  const saved = engine.get(run.id);
+  delete saved.usagePartial;
+  saved.tokensUsed = 0;
+  const checkpoint = join(engine.root, 'runs', run.id, 'run.json');
+  await writeFile(checkpoint, JSON.stringify(saved));
+  const restored = reopen().get(run.id);
+  assert.equal(restored.tokensUsed, null);
+  assert.equal(restored.usagePartial, true);
+  const previous = saved.results.planJob;
+  saved.results.planJob = { ...previous, previous, attempt: 2, usage: { input_tokens: 0, output_tokens: 0 } };
+  await writeFile(checkpoint, JSON.stringify(saved));
+  const restarted = reopen();
+  assert.equal(restarted.get(run.id).tokensUsed, 0);
+  const retry = restarted.retry(run.id);
+  await until(retry, 'failed');
+  assert.equal(retry.usagePartial, true);
+  assert.match(retry.events.at(-1).message, /Incomplete token usage/);
+  assert.equal(calls, 1);
+});
+
+test('failed workers retain reported tokens and command count without counting cache twice', async (t) => {
+  const { engine, request } = await fixture(t, {
+    runCodex: async ({ onCommand }) => {
+      onCommand(2);
+      throw Object.assign(new Error('Command limit'), {
+        usage: { input_tokens: 8, cached_input_tokens: 6, output_tokens: 0 },
+      });
+    },
+  });
+  const run = engine.start(request);
+  await until(run, 'failed');
+  assert.equal(run.tokensUsed, 8);
+  assert.equal(run.results.planJob.commandsUsed, 2);
+  assert.equal(run.results.planJob.usage.output_tokens, 0);
+});
+
 test('token cap counts reported input and output once, including repair and retry attempts', async (t) => {
   let calls = 0;
   const { engine, request } = await fixture(t, {
@@ -583,11 +671,27 @@ test('token cap counts reported input and output once, including repair and retr
   assert.equal(calls, 1);
   assert.equal(run.tokensUsed, 10);
   assert.match(run.results.code.error, /Token budget/);
+  const verifyAccounting = (record) => {
+    const summary = summarizeRun(record);
+    assert.equal(summary.nodes.find((node) => node.id === 'code').attempts[0].status, 'failed');
+    const data = analyzeRuns([summary]);
+    assert.equal(data.tokens, 10);
+    assert.equal(data.cached, 5);
+    assert.equal(data.incomplete, 0);
+    assert.equal(data.cachePartial, false);
+    assert.deepEqual(data.agentUsage.map((row) => row.nodeId), ['planJob']);
+  };
+  assert.equal(run.results.code.budgetRejected, true);
+  verifyAccounting(run);
+  const legacy = structuredClone(run);
+  delete legacy.results.code.budgetRejected;
+  verifyAccounting(legacy);
   const retry = engine.retry(run.id);
   await until(retry, 'failed');
   assert.equal(calls, 1);
   assert.equal(retry.tokensUsed, 10);
   assert.equal(retry.results.code.attempt, 2);
+  verifyAccounting(retry);
 });
 
 test('a pending pause takes effect before starting a repair writer', async (t) => {

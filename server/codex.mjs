@@ -3,6 +3,7 @@ import { existsSync } from 'node:fs';
 import { delimiter, isAbsolute, join } from 'node:path';
 import { stripVTControlCharacters } from 'node:util';
 import { programs } from '../shared/blueprint.mjs';
+import { cleanUsage } from '../shared/metrics.mjs';
 
 const windows = process.platform === 'win32';
 const system32 = join(process.env.SystemRoot || 'C:\\Windows', 'System32');
@@ -120,6 +121,8 @@ function stopTree(child) {
 }
 
 export async function runCodex({
+  maxCommands = 0,
+  onCommand = () => {},
   cwd,
   prompt,
   model = '',
@@ -129,6 +132,8 @@ export async function runCodex({
   signal,
   onEvent = () => {},
 }) {
+  if (!Number.isInteger(maxCommands) || maxCommands < 0 || maxCommands > 200)
+    throw new Error('Invalid Codex command limit.');
   if (!['read-only', 'workspace-write'].includes(access)) throw new Error('Invalid Codex sandbox.');
   if (typeof cwd !== 'string' || !isAbsolute(cwd)) throw new Error('Codex requires an absolute workspace path.');
   if (typeof prompt !== 'string' || !prompt.trim()) throw new Error('A Codex prompt is required.');
@@ -194,6 +199,7 @@ export async function runCodex({
       failure,
       stopped,
       usage,
+      commandsUsed = 0,
       complete = false,
       failed = false;
     function stop(error) {
@@ -209,14 +215,29 @@ export async function runCodex({
     signal?.addEventListener('abort', abort, { once: true });
 
     function consume(line) {
-      if (stopped || !line.trim()) return;
+      if (!line.trim()) return;
       let event;
       try {
         event = JSON.parse(line);
       } catch {
         return;
       }
+      // A recovered turn must not inherit estimates from a transient error.
+      if (event?.type === 'turn.completed' || (!complete && event?.usage && ['turn.failed', 'error'].includes(event.type)))
+        usage = cleanUsage(event.usage);
       const item = event?.item;
+      // A stop request does not discard starts already buffered on stdout.
+      if (event?.type === 'item.started' && item?.type === 'command_execution') {
+        commandsUsed++;
+        if (!stopped && maxCommands && commandsUsed > maxCommands)
+          stop(new Error(`Workspace command limit exceeded (${commandsUsed}/${maxCommands}). The last command may have started.`));
+        try {
+          onCommand(commandsUsed);
+        } catch (error) {
+          stop(error);
+        }
+      }
+      if (stopped) return;
       let label;
       switch (event?.type) {
         case 'thread.started':
@@ -246,13 +267,6 @@ export async function runCodex({
           break;
         case 'turn.completed':
           complete = true;
-          if (event.usage) {
-            usage = {};
-            for (const key of ['input_tokens', 'cached_input_tokens', 'output_tokens']) {
-              const value = event.usage[key];
-              usage[key] = Number.isSafeInteger(value) && value >= 0 ? value : 0;
-            }
-          }
           break;
         case 'turn.failed':
           failed = true;
@@ -273,11 +287,13 @@ export async function runCodex({
     }
 
     child.stdout.setEncoding('utf8').on('data', (chunk) => {
-      if (stopped) return;
       const lines = (pending + chunk).split('\n');
       pending = lines.pop();
       for (const line of lines) consume(line);
-      if (pending.length > 8 * 1024 * 1024) stop(new Error('Codex produced a single event larger than 8 MiB.'));
+      if (pending.length > 8 * 1024 * 1024) {
+        pending = '';
+        stop(new Error('Codex produced a single event larger than 8 MiB.'));
+      }
     });
     child.stderr.setEncoding('utf8').on('data', (chunk) => {
       stderr = (stderr + chunk).slice(-4096);
@@ -292,14 +308,15 @@ export async function runCodex({
       clearTimeout(timer);
       signal?.removeEventListener('abort', abort);
       consume(pending);
-      if (stopped) return reject(stopped);
+      const fail = (error) => reject(Object.assign(error, { usage, commandsUsed }));
+      if (stopped) return fail(stopped);
       if (failed || code !== 0 || !complete)
-        return reject(
+        return fail(
           new Error(
             failure || describeFailure(stderr) || 'Codex exited before completing the turn (exit ' + code + ').',
           ),
         );
-      if (!text) return reject(new Error('Codex completed without a final message.'));
+      if (!text) return fail(new Error('Codex completed without a final message.'));
       resolve(usage ? { text, usage } : { text });
     });
     child.stdin.end(prompt, 'utf8');

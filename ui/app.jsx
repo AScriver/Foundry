@@ -582,9 +582,9 @@ function App() {
                 </div>
                 <Status status={run.status} />
                 <RunClock run={run} />
-                {run.mode === 'live' && run.tokensUsed != null && (
+                {run.mode === 'live' && (
                   <code className="token-clock" title="Reported input and output tokens">
-                    {run.tokensUsed.toLocaleString()}
+                    {run.tokensUsed?.toLocaleString() ?? 'unknown'}{run.usagePartial && run.tokensUsed != null ? ' (partial)' : ''}
                     {f.tokenBudget ? ' / ' + f.tokenBudget.toLocaleString() : ''} tokens
                   </code>
                 )}

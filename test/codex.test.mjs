@@ -32,7 +32,7 @@ function fakeInstall(t) {
   });
 }
 
-function fakeSession(t, events, code = 0) {
+function fakeSession(t, events, code = 0, chunkSize = 3) {
   fakeInstall(t);
   const seen = { prompt: '' };
   t.mock.method(childProcess, 'spawn', (path, args, options) => {
@@ -48,7 +48,7 @@ function fakeSession(t, events, code = 0) {
     child.stdin.on('end', () => {
       child.stderr.end('Secret from CLI stderr');
       const wire = Buffer.from(events.map((event) => JSON.stringify(event)).join('\r\n'));
-      for (let i = 0; i < wire.length; i += 3) child.stdout.write(wire.subarray(i, i + 3));
+      for (let i = 0; i < wire.length; i += chunkSize) child.stdout.write(wire.subarray(i, i + chunkSize));
       child.stdout.end();
       child.emit('close', code);
     });
@@ -100,6 +100,70 @@ test('detects version; prompts go through stdin, not shell arguments or logs', a
   assert.ok(!seen.args.some((arg) => arg.startsWith('model_reasoning_effort=')));
 });
 
+const commandStart = { type: 'item.started', item: { type: 'command_execution', command: 'Secret' } };
+
+test('exact command ceiling excludes edits and completions; malformed usage stays unknown', async (t) => {
+  fakeSession(t, [
+    commandStart,
+    { ...commandStart, type: 'item.completed' },
+    { type: 'item.started', item: { type: 'file_change' } },
+    answer,
+    { ...complete, usage: { input_tokens: 0, output_tokens: -1, cached_input_tokens: '2', extra: 'Secret' } },
+  ]);
+  const counts = [];
+  const response = await runCodex({ ...request, maxCommands: 1, onCommand: (n) => counts.push(n) });
+  assert.deepEqual(counts, [1]);
+  assert.deepEqual(response.usage, { input_tokens: 0, output_tokens: null, cached_input_tokens: null });
+});
+
+test('recovered completion without usage clears transient error telemetry', async (t) => {
+  fakeSession(t, [{ type: 'error', usage: complete.usage }, answer, { type: 'turn.completed' }]);
+  assert.equal((await runCodex(request)).usage, undefined);
+});
+
+test('buffered starts after the first excess command count without changing the stop reason', async (t) => {
+  fakeSession(t, [commandStart, commandStart, commandStart, answer, complete], 0, Infinity);
+  const counts = [];
+  await assert.rejects(runCodex({ ...request, maxCommands: 1, onCommand: (n) => counts.push(n) }), (error) => {
+    assert.match(error.message, /command limit exceeded.*2\/1/i);
+    assert.equal(error.commandsUsed, 3);
+    assert.deepEqual(counts, [1, 2, 3]);
+    return true;
+  });
+});
+
+test('first excess command stops the worker even if a final answer follows', async (t) => {
+  fakeSession(t, [commandStart, commandStart, answer, complete]);
+  await assert.rejects(runCodex({ ...request, maxCommands: 1 }), (error) => {
+    assert.match(error.message, /command limit exceeded.*2\/1/i);
+    assert.equal(error.commandsUsed, 2);
+    assert.doesNotMatch(JSON.stringify(error), /Secret/);
+    return true;
+  });
+});
+
+test('cancellation retains sanitized usage and commands without a final answer', async (t) => {
+  const controller = new AbortController();
+  fakeSession(t, [commandStart, commandStart, complete, { type: 'turn.started' }, answer]);
+  await assert.rejects(runCodex({
+    ...request, signal: controller.signal, maxCommands: 0,
+    onEvent: (label) => { if (label === 'Agent working') controller.abort(); },
+  }), (error) => {
+    assert.equal(error.name, 'AbortError');
+    assert.deepEqual(error.usage, complete.usage);
+    assert.equal(error.commandsUsed, 2);
+    return true;
+  });
+});
+
+test('failed turn retains only whitelisted partial usage', async (t) => {
+  fakeSession(t, [{ type: 'turn.failed', usage: { output_tokens: 4, private: 'Secret' } }]);
+  await assert.rejects(runCodex(request), (error) => {
+    assert.deepEqual(error.usage, { input_tokens: null, cached_input_tokens: null, output_tokens: 4 });
+    return true;
+  });
+});
+
 test('passes explicit model, reasoning effort, and workspace-write sandbox', async (t) => {
   const seen = fakeSession(t, [answer, complete]);
   await runCodex({ ...request, model: 'provider/my-model', effort: 'high', access: 'workspace-write' });
@@ -114,6 +178,7 @@ test('rejects unsupported access, invalid options, and aborted requests without 
   await assert.rejects(runCodex({ ...request, access: 'danger-full-access' }), /sandbox/);
   await assert.rejects(runCodex({ ...request, model: '--trust' }), /model/);
   await assert.rejects(runCodex({ ...request, effort: 'other' }), /effort/);
+  await assert.rejects(runCodex({ ...request, maxCommands: 201 }), /command limit/);
   await assert.rejects(runCodex({ ...request, signal: AbortSignal.abort() }), { name: 'AbortError' });
   assert.equal(spawn.mock.callCount(), 0);
 });
@@ -140,7 +205,7 @@ for (const [name, events, code, expected] of [
 }
 
 // Launch only disposable Node fixtures, with a short self-expiry even if the test fails.
-for (const mode of ['cancel', 'timeout']) {
+for (const mode of ['cancel', 'timeout', 'command limit']) {
   test(mode + ' stops a running process tree', async (t) => {
     fakeInstall(t);
     const spawn = childProcess.spawn;
@@ -155,12 +220,17 @@ for (const mode of ['cancel', 'timeout']) {
         const nested = require('node:child_process').spawn(process.execPath, ['-e', 'setTimeout(() => {}, 8000)'],
           { windowsHide: true, stdio: 'ignore' });
         console.log(JSON.stringify({ type: 'thread.started', pid: nested.pid }));
+        if (${mode === 'command limit'}) {
+          const start = JSON.stringify(${JSON.stringify(commandStart)});
+          console.log(start);
+          console.log(start);
+        }
       `,
         ],
         options,
       );
       child.stdout.once('data', (line) => {
-        grandchild = JSON.parse(String(line)).pid;
+        grandchild = JSON.parse(String(line).split('\n')[0]).pid;
       });
       return child;
     });
@@ -168,12 +238,13 @@ for (const mode of ['cancel', 'timeout']) {
       runCodex({
         ...request,
         timeoutMs: mode === 'timeout' ? 1000 : 5000,
+        maxCommands: mode === 'command limit' ? 1 : 0,
         signal: controller.signal,
         onEvent: () => {
           if (mode === 'cancel') controller.abort();
         },
       }),
-      mode === 'cancel' ? { name: 'AbortError' } : /timed out/,
+      mode === 'cancel' ? { name: 'AbortError' } : mode === 'timeout' ? /timed out/ : /command limit exceeded/i,
     );
     assert.ok(Number.isInteger(grandchild));
     const alive = () => {

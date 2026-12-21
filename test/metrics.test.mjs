@@ -156,6 +156,26 @@ test('agent totals follow repair history, including failed and invalidated attem
   assert.doesNotMatch(JSON.stringify([rows, repaired.nodes]), /private|Add a test/);
 });
 
+test('cache coverage is independent of valid input and output totals', () => {
+  const record = (id, fields) => run({ id, results: { work: step(0, 1, 'completed', { usage: fields }) } });
+  const noCache = record('missing', { ...usage, cached_input_tokens: -1 });
+  assert.equal(noCache.tokens, 24);
+  assert.equal(noCache.partial, false);
+  assert.equal(noCache.cachePartial, true);
+  assert.equal(analyzeRuns([noCache]).cached, null);
+  for (const value of [-1, 0.5, '2', null, Number.MAX_SAFE_INTEGER + 1]) {
+    const invalid = record('invalid', { ...usage, input_tokens: value });
+    assert.equal(invalid.tokens, null);
+    assert.equal(invalid.partial, true);
+    assert.equal(invalid.cached, 15);
+    const data = analyzeRuns([invalid, noCache]);
+    assert.equal(data.tokens, 24);
+    assert.equal(data.cached, 15);
+    assert.equal(data.cachePartial, true);
+    assert.equal(data.agentUsage[0].cached, 15);
+  }
+});
+
 test('unknown usage stays distinct from measured zero and partial rows link to measured runs', () => {
   const missing = run({ id: 'unknown', finished: at(40), results: { work: step(0, 1) } });
   const zero = run({

@@ -57,7 +57,8 @@ function Summary({ data, live }) {
       </Metric>
       {live && (
         <Metric icon={Coins} title="Reported tokens" value={number(data.tokens)}>
-          {data.tokens === null ? 'No usage recorded' : number(data.cached) + ' cached input'}
+          {data.incomplete > 0 && data.tokens !== null && 'Partial total · '}
+          {data.cached == null ? 'Cached input unknown' : number(data.cached) + ' cached input' + (data.cachePartial ? ' (partial)' : '')}
         </Metric>
       )}
     </section>
@@ -89,12 +90,15 @@ function RunTrend({ data, select, live }) {
       <div className="an-key">
         <span>{byTokens ? 'Uncached input + output' : 'Work'}</span>
         <span>{byTokens ? 'Cached input' : 'Operator wait'}</span>
-        {!byTokens && recent.some((r) => r.waitMs === null) && <span>Unsplit</span>}
+        {recent.some((r) => byTokens ? r.cached == null || r.cachePartial || r.partial : r.waitMs === null) && <span>Unsplit</span>}
       </div>
       <div className="an-trend">
         {recent.map((run) => {
           const value = read(run);
-          const secondary = byTokens ? Math.min(run.cached, value) : run.waitMs;
+          const secondary = byTokens
+            ? run.cached == null || run.cachePartial || run.partial ? null : Math.min(run.cached, value)
+            : run.waitMs;
+          const display = byTokens && value == null ? 'Unknown' : format(value) + (byTokens && run.partial ? ' (partial)' : '');
           const caption =
             label(run) +
             ' · ' +
@@ -102,7 +106,7 @@ function RunTrend({ data, select, live }) {
             ' · ' +
             run.status +
             ' · ' +
-            format(value) +
+            display +
             (byTokens ? '' : ' · Work ' + elapsed(run.workMs) + ' · Wait ' + elapsed(run.waitMs));
           return (
             <button
@@ -123,7 +127,7 @@ function RunTrend({ data, select, live }) {
                   </>
                 )}
               </span>
-              <code>{format(value)}</code>
+              <code>{display}</code>
             </button>
           );
         })}
@@ -344,7 +348,7 @@ function AgentUsage({ rows, select }) {
                 </td>
                 <td data-label="Attempts">{number(row.attempts)}</td>
                 <td data-label="Tokens"><b>{number(row.tokens)}</b></td>
-                <td data-label="Cached input">{number(row.cached)}</td>
+                <td data-label="Cached input">{row.cached == null ? 'Unknown' : number(row.cached) + (row.cachePartial ? ' (partial)' : '')}</td>
                 <td>
                   <button className="ghost" onClick={() => select(row.runId)}>
                     Open run <ArrowUpRight />

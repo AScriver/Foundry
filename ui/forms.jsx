@@ -145,6 +145,10 @@ export function AgentForm({ config, agent, fork, save, close }) {
             onChange={(e) => set({ ...a, timeout: e.target.value === '' ? '' : Number(e.target.value) })}
           />
         </Field>
+        <Field label="Workspace commands per attempt" hint="0 = off. Stops on the first command over the limit.">
+          <input type="number" min={0} max={200} step={1} value={a.maxCommands ?? ''}
+            placeholder="0" onChange={(e) => set({ ...a, maxCommands: e.target.value === '' ? undefined : Number(e.target.value) })} />
+        </Field>
         <Field label="Model ID">
           <input placeholder="Codex default" maxLength={120} {...field(a, set, 'model')} />
         </Field>
@@ -231,7 +235,7 @@ function bindStarterProfiles(next, f) {
     const assigned = allNodes(f).filter((n) => n.agentId === original.id);
     if (!assigned.length) continue;
     let agent = next.agents.find((a) =>
-      ['prompt', 'access', 'model', 'effort', 'timeout'].every((k) => a[k] === original[k]),
+      ['prompt', 'access', 'model', 'effort', 'timeout', 'maxCommands'].every((k) => a[k] === original[k]),
     );
     if (!agent) {
       agent = { ...original, id: uid(), name: freshName(next.agents, original.name) };
