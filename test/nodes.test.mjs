@@ -4,6 +4,8 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { runUtility } from '../server/nodes.mjs';
+import { summarizeRun } from '../shared/metrics.mjs';
+import { hash } from 'node:crypto';
 import { defaultConfig, pruneReferences, validateConfig, validateStart } from '../shared/blueprint.mjs';
 import { edgesFor, incomingFor } from '../shared/graph.mjs';
 
@@ -28,6 +30,116 @@ const condition = (changes) => ({
   ...changes,
 });
 const scenario = (...assertions) => ({ type: 'scenario', assertions });
+const json = (pointer, value, operator = 'jsonEquals') => ({ path: 'result.json', operator, pointer, value });
+
+test('JSON contracts select own properties, array elements and root alongside file checks', async t => {
+  const { cwd } = await fixture(t);
+  await writeFile(join(cwd, 'result.json'),
+    '{"a/b~":[false,null,"false",2.5],"__proto__":"private","~1":{"":true}}');
+  const node = scenario(
+    { path: 'src/sample.txt', operator: 'exists' },
+    json('', 'object', 'jsonType'), json('/a~1b~0', 'array', 'jsonType'),
+    json('/a~1b~0/0', 'false'), json('/a~1b~0/1', 'null'), json('/a~1b~0/2', '"false"'),
+    json('/a~1b~0/3', '2.5'), json('/__proto__', '"private"'), json('/~01/', 'true'),
+    ...['boolean', 'null', 'string', 'number'].map((type, i) => json('/a~1b~0/' + i, type, 'jsonType')),
+  );
+  const { text } = await runUtility({ cwd, node });
+  assert.equal(text.match(/PASS/g).length, node.assertions.length);
+  assert.doesNotMatch(text, /private|false|__proto__/);
+  await writeFile(join(cwd, 'result.json'), 'false');
+  await runUtility({ cwd, node: scenario(json('', 'false')) });
+});
+
+test('JSON failures are distinct, repairable and redact inputs and parser diagnostics', async t => {
+  const { cwd } = await fixture(t);
+  const file = join(cwd, 'result.json');
+  const fail = async (rule, reason) => assert.rejects(runUtility({ cwd, node: scenario(rule) }), err => {
+    assert.equal(err.repairable, true);
+    assert.match(err.message, reason);
+    assert.match(err.message, /result\.json/);
+    assert.doesNotMatch(err.message, /secret|SyntaxError|Unexpected|actual|expected/i);
+    assert.ok(err.message.length < 200);
+    return true;
+  });
+  const rule = json('/secret', '"expected"');
+  await fail(rule, /Missing file/);
+  await writeFile(file, '{"secret":"actual" invalid}');
+  await fail(rule, /Invalid JSON/);
+  await writeFile(file, '{"secret":"actual","list":[false,null,"false"]}');
+  await fail(rule, /Wrong JSON value/);
+  await fail(json('/list', 'object', 'jsonType'), /Wrong JSON type/);
+  for (const pointer of ['/constructor', '/list/00', '/list/length', '/list/-', '/list/3', '/secret/0'])
+    await fail(json(pointer, 'null'), /Pointer not found/);
+  for (const [index, literal] of ['"false"', 'false', 'false'].entries())
+    await fail(json('/list/' + index, literal), /Wrong JSON value/);
+});
+
+test('only failed JSON assertions share their hint, without changing proof identity', async t => {
+  const { cwd } = await fixture(t);
+  await writeFile(join(cwd, 'result.json'), '{"secret":"actual"}');
+  const pass = { ...json('/secret', 'string', 'jsonType'), failureHint: 'Passing hint' };
+  const fail = { ...json('/secret', '"expected"'), failureHint: 'Check item readiness.' };
+  const node = scenario(pass, fail);
+  assert.doesNotMatch((await runUtility({ node, preview: true })).text, /hint|readiness/i);
+  assert.doesNotMatch((await runUtility({ cwd, node: scenario(pass) })).text, /Passing hint/);
+  await assert.rejects(runUtility({ cwd, node }), err => {
+    assert.equal(err.repairable, true);
+    assert.match(err.message, /Wrong JSON value · Hint: Check item readiness\./);
+    assert.doesNotMatch(err.message, /Passing hint|secret|actual|expected/);
+    return true;
+  });
+  const proof = () => summarizeRun({
+    factory: { layers: [{ nodes: [{ id: 'suite', ...node }] }] },
+    results: { suite: { status: 'completed' } },
+  }).evidence;
+  const original = proof();
+  delete node.assertions[1].failureHint;
+  assert.deepEqual(proof(), original);
+});
+
+test('JSON validation runs on config, preview and execution; unsafe reads fail closed', async t => {
+  const rule = json('', 'false');
+  const config = defaultConfig();
+  const suite = config.factories[0].layers[3].nodes[0];
+  Object.assign(suite, scenario(rule));
+  delete suite.checks;
+  validateConfig(config);
+  await runUtility({ node: suite, preview: true });
+  for (const invalid of [
+    { failureHint: 42 }, { failureHint: 'x'.repeat(161) }, { failureHint: 'secret\nPASS' },
+    { operator: 'jsonType', value: 'boolean', failureHint: 'secret\u001b' },
+    { pointer: undefined }, { pointer: 'name' }, { pointer: '/~' }, { pointer: '/~2' },
+    { pointer: '/' + 'x'.repeat(500) }, { path: '../file' }, { operator: 'jsonType', value: 'date' },
+    ...[null, false, '[]', '{}', '1e999', '9007199254740992', 'secret', '"' + 'x'.repeat(1999) + '"']
+      .map(value => ({ value })),
+  ]) {
+    suite.assertions = [{ ...rule, ...invalid }];
+    assert.throws(() => validateConfig(config));
+    for (const preview of [true, false])
+      await assert.rejects(runUtility({ node: suite, preview }), err => !/secret|cwd|path argument/i.test(err.message));
+  }
+  for (const operator of ['jsonEquals', 'jsonType'])
+    await assert.rejects(runUtility({ node: condition({ ...rule, operator, target: 'file' }), preview: true }), /file comparison/);
+  const { cwd } = await fixture(t);
+  const file = join(cwd, rule.path);
+  const run = () => runUtility({ cwd, node: scenario(rule) });
+  await writeFile(file, Buffer.alloc(1024 * 1024 + 1));
+  await assert.rejects(run(), /1 MiB/);
+  await writeFile(file, Buffer.from([255]));
+  await assert.rejects(run(), /utf-8/i);
+  await assert.rejects(runUtility({ cwd, node: scenario({ ...rule, path: 'src' }) }), /regular workspace file/);
+});
+
+test('proof identity includes JSON selector and predicate without changing old signatures', () => {
+  const assertions = [json('', 'null'), json('/a', 'null'), json('/a', 'false'), json('/a', 'null', 'jsonType'),
+    { operator: 'exists', path: 'result.json' }];
+  const { evidence } = summarizeRun({
+    factory: { layers: [{ nodes: [{ id: 'suite', ...scenario(...assertions) }] }] },
+    results: { suite: { status: 'completed' } },
+  });
+  assert.equal(new Set(evidence).size, assertions.length);
+  assert.equal(evidence.at(-1), hash('sha256', '["assertion","result.json","exists",null]'));
+});
 const router = path => ({ type: 'condition', target: 'changes', operator: 'changed', path });
 const scope = path => ({ operator: 'within', path });
 const protectedPaths = path => ({ operator: 'protected', path });
@@ -171,10 +283,12 @@ test('paths outside the snapshot, links and non-text inputs stop the check even 
   await writeFile(join(dir, 'outside.txt'), 'test');
   await link(join(dir, 'outside.txt'), join(cwd, 'hard.txt'));
   await assert.rejects(check('hard.txt'), /without links/);
+  await assert.rejects(runUtility({ cwd, node: scenario({ ...json('', 'null'), path: 'hard.txt' }) }), /without links/);
   const outside = join(dir, 'sibling');
   await mkdir(outside);
   await symlink(outside, join(cwd, 'shortcut'), process.platform === 'win32' ? 'junction' : 'dir');
   await assert.rejects(check('shortcut/anything'), /without links/);
+  await assert.rejects(runUtility({ cwd, node: scenario({ ...json('', 'null'), path: 'shortcut/anything' }) }), /without links/);
   await writeFile(join(cwd, 'binary'), Buffer.alloc(10));
   await assert.rejects(check('binary', 'excludes'), /UTF-8/);
   await writeFile(join(cwd, 'large'), Buffer.alloc(1024 * 1024 + 1));

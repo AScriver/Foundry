@@ -86,7 +86,11 @@ export function summarizeRun(r) {
           proof(['check', check, check === 'command' ? node.argv : null]);
         }
       if (node.type === 'scenario')
-        for (const rule of node.assertions) proof(['assertion', rule.path, rule.operator, rule.value]);
+        for (const rule of node.assertions) {
+          const signature = ['assertion', rule.path, rule.operator, rule.value];
+          if (['jsonEquals', 'jsonType'].includes(rule.operator)) signature.push(rule.pointer);
+          proof(signature);
+        }
       if (node.type === 'gate') proof(['approval']);
       if (node.type === 'agent' && node.review) proof(['review']);
     }

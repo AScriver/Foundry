@@ -48,6 +48,8 @@ import {
   routedTemplate,
   operations,
   diffAssertions,
+  jsonAssertions,
+  jsonTypes,
   pruneReferences,
 } from '../shared/blueprint.mjs';
 import { ancestorIds, edgesFor } from '../shared/graph.mjs';
@@ -661,6 +663,10 @@ function library(config, factory) {
     'Require files or text independently of code in the workspace.',
     { type: 'scenario', assertions: [{ path: '', operator: 'includes', value: '' }] },
   );
+  add('Verify', 'JSON contract', ClipboardCheck, 'Check a type or exact scalar by JSON Pointer. Example: result.json → /items/0/ready equals true.', {
+    type: 'scenario',
+    assertions: [{ path: 'result.json', operator: 'jsonEquals', pointer: '/items/0/ready', value: 'true' }],
+  });
   add('Verify', 'Required files', FileCheck2, 'Check for expected deliverables in the run copy.', {
     type: 'scenario',
     assertions: [{ path: '', operator: 'exists' }],
@@ -892,14 +898,22 @@ function RuleFields({ rule, set, condition = false }) {
   const diff = condition ? rule.target === 'changes' : Object.hasOwn(diffAssertions, rule.operator);
   const isFile = !diff && (!condition || rule.target === 'file');
   const needsText = ['includes', 'excludes'].includes(rule.operator);
-  const comparisons = condition ? operations : { ...operations, ...diffAssertions };
+  const json = !condition && Object.hasOwn(jsonAssertions, rule.operator);
+  const comparisons = condition ? operations : { ...operations, ...jsonAssertions, ...diffAssertions };
   function selectRule(operator, target = rule.target) {
     const next = { ...rule, operator };
     if (condition) next.target = target;
     if (target !== 'inputs') delete next.contextIds;
     if (condition && !['file', 'changes'].includes(target)) delete next.path;
     else if (diff !== (operator === 'changed' || Object.hasOwn(diffAssertions, operator))) next.path = '';
-    if (!['includes', 'excludes'].includes(operator)) delete next.value;
+    if (!condition && Object.hasOwn(jsonAssertions, operator)) {
+      next.pointer = json ? rule.pointer : '';
+      next.value = operator === 'jsonType' ? 'object' : '';
+    } else {
+      delete next.pointer;
+      delete next.failureHint;
+      if (!needsText || !['includes', 'excludes'].includes(operator)) delete next.value;
+    }
     set(next);
   }
   return (
@@ -959,6 +973,27 @@ function RuleFields({ rule, set, condition = false }) {
           </small>
         </Field>
       )}
+      {json && (
+        <>
+          <Field label="JSON Pointer" hint="Blank selects the root. Use /items/0/ready, ~1 for / and ~0 for ~.">
+            <input maxLength={500} placeholder="/items/0/ready" {...field(rule, set, 'pointer')} />
+          </Field>
+          {rule.operator === 'jsonType' ? (
+            <Field label="Expected JSON type">
+              <select {...field(rule, set, 'value')}>
+                {jsonTypes.map(type => <option key={type}>{type}</option>)}
+              </select>
+            </Field>
+          ) : (
+            <Field label="JSON scalar literal" hint={'Use false, 42, null or a quoted string like "false".'}>
+              <textarea required rows={2} maxLength={2000} {...field(rule, set, 'value')} />
+            </Field>
+          )}
+          <Field label="Failure hint · optional" hint="Shared with the writer and report on failure. Keep it non-sensitive.">
+            <input maxLength={160} placeholder="Check the readiness flag after processing each item." {...field(rule, set, 'failureHint')} />
+          </Field>
+        </>
+      )}
       {needsText && (
         <Field label="Exact text" hint="Case sensitive. Line endings are normalized.">
           <textarea
@@ -1004,9 +1039,9 @@ function ScenarioEditor({ n, set }) {
       >
         <Plus /> Add assertion
       </button>
-      {n.assertions.some(rule => Object.hasOwn(operations, rule.operator)) && (
+      {n.assertions.some(rule => !Object.hasOwn(diffAssertions, rule.operator)) && (
         <small>
-          File comparisons require regular workspace files, not folders or links. Text checks require
+          File comparisons require regular workspace files, not folders or links. Text and JSON checks require
           an existing UTF-8 file up to 1 MiB.
         </small>
       )}
@@ -1041,11 +1076,8 @@ function ConditionEditor({ n, set }) {
     </>
   );
 }
-function NodeRouting({ n, set, available, earlier, config, factory, count }) {
+function NodeRouting({ n, set, available, writers, repairsEnabled, count }) {
   const canRepair = ['check', 'scenario'].includes(n.type) || (n.type === 'agent' && n.review);
-  const writers = earlier.filter(
-    (item) => item.type === 'agent' && byId(config.agents, item.agentId)?.access === 'workspace-write',
-  );
   const context = n.type === 'agent' || (n.type === 'condition' && n.target === 'inputs');
   return (
     <details className="node-routing">
@@ -1115,13 +1147,13 @@ function NodeRouting({ n, set, available, earlier, config, factory, count }) {
           <Field
             label="Repair target"
             hint={
-              factory.repair
+              repairsEnabled
                 ? 'Select an earlier writer to receive feedback from a failed verification.'
                 : 'Repairs are disabled in Factory settings.'
             }
           >
             <select value={n.repairTo || ''} onChange={(e) => set({ ...n, repairTo: e.target.value })}>
-              <option value="">Automatic · preceding writer</option>
+              <option value="">Automatic · first node of previous layer must be a completed writer</option>
               {writers.map((w) => (
                 <option key={w.id} value={w.id}>
                   {w.name}
@@ -1204,8 +1236,11 @@ export function NodeForm({ config, factory, close, save, node, layerId }) {
     }
     if (saved.type === 'agent' && !saved.review) delete saved.repairTo;
     if (saved.type === 'scenario') {
-      for (const rule of saved.assertions)
+      for (const rule of saved.assertions) {
+        if (Object.hasOwn(jsonAssertions, rule.operator)) continue;
+        delete rule.pointer;
         if (!['includes', 'excludes'].includes(rule.operator)) delete rule.value;
+      }
     }
     if (saved.type === 'condition') {
       if (!['file', 'changes'].includes(saved.target)) delete saved.path;
@@ -1233,6 +1268,10 @@ export function NodeForm({ config, factory, close, save, node, layerId }) {
   const edited = editedFactory();
   const index = edited.layers.findIndex((l) => l.nodes.some((x) => x.id === n.id));
   const earlier = edited.layers.slice(0, index).flatMap((l) => l.nodes);
+  const repairsEnabled = factory.repair !== false && (factory.maxRepairs ?? 1) > 0;
+  const writers = earlier.filter(
+    (item) => item.type === 'agent' && byId(config.agents, item.agentId)?.access === 'workspace-write',
+  );
   const upstream = new Set(ancestorIds(edited, n.id));
   const available = earlier.filter((x) => upstream.has(x.id));
   const incoming = edgesFor(edited).filter((e) => e.to === n.id);
@@ -1430,13 +1469,18 @@ export function NodeForm({ config, factory, close, save, node, layerId }) {
         </>
       )}
 
+      {n.type === 'scenario' && repairsEnabled &&
+        !n.repairTo && writers.length > 0 && !writers.includes(edited.layers[index - 1]?.nodes[0]) && (
+          <Info>
+            Automatic repair can’t reach an earlier writer across layers. Choose one under Routing → Repair target.
+          </Info>
+        )}
       <NodeRouting
         n={n}
         set={set}
         available={available}
-        earlier={earlier}
-        config={config}
-        factory={factory}
+        writers={writers}
+        repairsEnabled={repairsEnabled}
         count={incoming.length}
       />
       {node && !end && old?.nodes.length === 1 && (

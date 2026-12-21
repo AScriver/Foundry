@@ -32,6 +32,14 @@ The reference sets a **350,000 reported-token threshold**, two shared repair att
 - **Project command** executes a supported local program directly under a read-only Codex sandbox, without a model call or shell. Use one literal argument per line. Example: choose `python`, then enter `-m` and `unittest` on separate lines. Use separate check nodes for more commands. Available choices are Node, Python, Git, Go, Cargo, Java and .NET, subject to local PATH. A nonzero exit blocks the next layer. Tools needing dependency installs, network, cache writes or build outputs may not work in this profile.
 - Place review and approval **after the last writer**. A blocking reviewer must return PASS. An explicit REVISE or repairable test failure can send feedback to the preceding writer or an earlier writer chosen under **Routing, context & output**. Up to three repairs per run are shared by automatic retries and operator requests. Missing verdicts or CLI failures are not automatic requests to rewrite the code.
 
+### Check structured output
+
+**Verify → JSON contract** checks a regular UTF-8 workspace file (up to 1 MiB, no links) without running code. In `result.json`, select `/items/0/ready` and compare with `true`. A blank JSON Pointer selects the root; use zero-based indices without leading zeros, `~1` for slash and `~0` for tilde (500 characters max).
+
+Automatic repair requires a completed writer as the first node of the immediately previous layer. If guards or routers intervene, choose the writer under **Routing → Repair target**. JSON checks omit selectors and values from feedback. Add an optional non-sensitive failure hint (one line, up to 160 characters) to guide repairs. Only a failed assertion shares its hint with the report and repair writer.
+
+Mix these scenario assertions with file or change checks. **JSON scalar equals** takes one JSON literal (up to 2,000 characters; numbers within the finite safe range). Missing, `null`, `false` and `"false"` are distinct. **JSON type** checks object, array, string, number, boolean or null. Preview skips reads. These checks verify output structure or values, not behavior.
+
 ### Check changed paths
 
 Place these nodes after the writer. Enter one literal, case-sensitive Git path per line: `README.md` matches only that file; `src/` covers its subtree, not `src-old/`. Use up to 32 lines (500 characters each, 4,096 total), without blanks, globs, backslashes, traversal or `.git`. The diff includes unignored additions, deletions and both sides of renames.

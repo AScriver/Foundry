@@ -16,6 +16,8 @@ test('path assertions are named but do not count as code tests', () => {
   suite.type = 'scenario';
   suite.assertions = [{ operator: 'within', path: 'src/' }, { operator: 'protected', path: 'src/vendor/' }];
   assert.ok(gaps(factory).some(row => /No code tests.*Change scope.*Protected paths/.test(row.detail)));
+  suite.assertions.push({ operator: 'jsonType', path: 'result.json', pointer: '', value: 'object' });
+  assert.ok(gaps(factory).some(row => /No code tests.*Change scope.*Protected paths.*JSON contract/.test(row.detail)));
 });
 
 test('switching source leaves valid wiring but removes example coverage; selecting tests closes the gap', () => {

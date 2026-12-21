@@ -1,7 +1,7 @@
 import { changedPaths } from './workspace.mjs';
 import { lstat, open, realpath } from 'node:fs/promises';
 import { isAbsolute, join, relative } from 'node:path';
-import { changeRules, diffAssertions, operations, targets, validateUtility } from '../shared/blueprint.mjs';
+import { changeRules, diffAssertions, jsonAssertions, operations, targets, validateUtility } from '../shared/blueprint.mjs';
 
 const maxTextBytes = 1024 * 1024;
 const textRule = (rule) => ['includes', 'excludes'].includes(rule.operator);
@@ -11,9 +11,31 @@ function compare(text, rule) {
   return rule.operator === 'includes' ? found : !found;
 }
 
+function compareJson(text, rule) {
+  let value;
+  try {
+    value = JSON.parse(text);
+  } catch {
+    return { passed: false, reason: 'Invalid JSON' };
+  }
+  for (const token of rule.pointer.split('/').slice(1)) {
+    const key = token.replaceAll('~1', '/').replaceAll('~0', '~');
+    if (value === null || typeof value !== 'object' ||
+        (Array.isArray(value) && !/^(0|[1-9][0-9]*)$/.test(key)) || !Object.hasOwn(value, key))
+      return { passed: false, reason: 'JSON Pointer not found' };
+    value = value[key];
+  }
+  if (rule.operator === 'jsonType') {
+    const type = value === null ? 'null' : Array.isArray(value) ? 'array' : typeof value;
+    return type === rule.value ? { passed: true } : { passed: false, reason: 'Wrong JSON type' };
+  }
+  return value === JSON.parse(rule.value) ? { passed: true } : { passed: false, reason: 'Wrong JSON value' };
+}
+
 // These rules inspect only regular files. A missing file fails both substring
 // tests; "absent" is explicit and never masks permissions, links or read errors.
 async function inspect(cwd, rule, signal) {
+  const json = Object.hasOwn(jsonAssertions, rule.operator);
   const root = await realpath(cwd);
   let path = root;
   const parts = rule.path.split(/[\\/]/);
@@ -24,7 +46,7 @@ async function inspect(cwd, rule, signal) {
       if (error.code === 'ENOENT') return null;
       throw error;
     });
-    if (!info) return rule.operator === 'absent';
+    if (!info) return { passed: rule.operator === 'absent', reason: json ? 'Missing file' : '' };
     if (
       info.isSymbolicLink() ||
       (index < parts.length - 1 ? !info.isDirectory() : !info.isFile() || info.nlink !== 1)
@@ -34,7 +56,7 @@ async function inspect(cwd, rule, signal) {
     if (isAbsolute(actual) || /^(?:\.\.|\.git)(?:[\\/]|$)/i.test(actual))
       throw new Error('Unsafe workspace path: ' + rule.path);
   }
-  if (!textRule(rule)) return rule.operator === 'exists';
+  if (!json && !textRule(rule)) return { passed: rule.operator === 'exists' };
   const file = await open(path, 'r');
   try {
     const info = await file.stat();
@@ -50,7 +72,7 @@ async function inspect(cwd, rule, signal) {
     }
     const text = new TextDecoder('utf-8', { fatal: true }).decode(buffer);
     if (text.includes('\0')) throw new Error('Choose a UTF-8 text file: ' + rule.path);
-    return compare(text, rule);
+    return json ? compareJson(text, rule) : { passed: compare(text, rule) };
   } finally {
     await file.close();
   }
@@ -103,7 +125,7 @@ export async function runUtility({
       };
     }
     const text = { brief, criteria, inputs: inputs.map((item) => item.text || '').join('\n') }[node.target];
-    const match = node.target === 'file' ? await inspect(cwd, node, signal) : compare(text, node);
+    const match = node.target === 'file' ? (await inspect(cwd, node, signal)).passed : compare(text, node);
     signal?.throwIfAborted();
     const branch = match ? 'yes' : 'no';
     const label = node.target === 'file' ? node.path : targets[node.target];
@@ -125,8 +147,12 @@ export async function runUtility({
       passed = result.passed;
       detail = result.text;
     } else {
-      passed = await inspect(cwd, rule, signal);
-      detail = rule.path + ' · ' + operations[rule.operator];
+      const result = await inspect(cwd, rule, signal);
+      passed = result.passed;
+      detail = rule.path + ' · ' + (operations[rule.operator] ?? jsonAssertions[rule.operator]);
+      if (result.reason) detail += ' · ' + result.reason;
+      if (!passed && Object.hasOwn(jsonAssertions, rule.operator) && rule.failureHint?.trim())
+        detail += ' · Hint: ' + rule.failureHint.trim();
     }
     signal?.throwIfAborted();
     if (!passed) failures++;

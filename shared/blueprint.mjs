@@ -37,9 +37,12 @@ export const targets = {
   changes: 'Changed paths?',
 };
 export const diffAssertions = { within: 'Change scope', protected: 'Protected paths' };
+export const jsonAssertions = { jsonEquals: 'JSON scalar equals', jsonType: 'JSON type' };
+export const jsonTypes = ['object', 'array', 'string', 'number', 'boolean', 'null'];
 export function scenarioLabel(node, fallback) {
   const labels = Array.isArray(node.assertions) ? node.assertions.map(rule =>
-    Object.hasOwn(diffAssertions, rule?.operator) ? diffAssertions[rule.operator] : 'File assertions',
+    Object.hasOwn(jsonAssertions, rule?.operator) ? 'JSON contract' :
+      Object.hasOwn(diffAssertions, rule?.operator) ? diffAssertions[rule.operator] : 'File assertions',
   ) : [];
   return labels.some(label => label !== 'File assertions') ? [...new Set(labels)].join(' + ') : fallback;
 }
@@ -420,7 +423,7 @@ export function changeRules(path) {
   }
   return rules;
 }
-export function validateFileRule(rule) {
+function validateFilePath(rule) {
   validText(rule?.path, 'Relative file path', 500);
   const parts = rule.path.split(/[\\/]/);
   ensure(
@@ -433,11 +436,38 @@ export function validateFileRule(rule) {
     ),
     'Use a regular file inside the workspace, e.g. src/index.js. No parent paths, wildcards or .git files.',
   );
+}
+export function validateFileRule(rule) {
+  validateFilePath(rule);
   ensure(
     typeof rule.operator === 'string' && Object.hasOwn(operations, rule.operator),
     'Choose a file comparison.',
   );
   if (['includes', 'excludes'].includes(rule.operator)) validText(rule.value, 'Expected text', 2000);
+}
+function validateJsonRule(rule) {
+  validateFilePath(rule);
+  if (rule.failureHint !== undefined) {
+    validText(rule.failureHint, 'Failure hint', 160, false);
+    ensure(!/[\p{Cc}\u2028\u2029]/u.test(rule.failureHint), 'Use one line without control characters for the failure hint.');
+  }
+  validText(rule.pointer, 'JSON Pointer', 500, false);
+  ensure((!rule.pointer || rule.pointer.startsWith('/')) && !/~(?![01])/.test(rule.pointer),
+    'Use an empty JSON Pointer or start with /. Escape ~ as ~0 and / as ~1.');
+  if (rule.operator === 'jsonType') {
+    ensure(jsonTypes.includes(rule.value), 'Choose a JSON type.');
+    return;
+  }
+  validText(rule.value, 'JSON literal', 2000);
+  let scalar;
+  try {
+    scalar = JSON.parse(rule.value);
+  } catch {
+    throw new Error('Enter one valid JSON scalar literal.');
+  }
+  ensure(scalar === null || typeof scalar !== 'object', 'Enter a JSON scalar, not an array or object.');
+  ensure(typeof scalar !== 'number' || Math.abs(scalar) <= Number.MAX_SAFE_INTEGER,
+    'Use a finite JSON number within the safe range.');
 }
 export function validateUtility(node) {
   if (node.type === 'scenario') {
@@ -447,6 +477,7 @@ export function validateUtility(node) {
     );
     for (const rule of node.assertions) {
       if (['within', 'protected'].includes(rule?.operator)) changeRules(rule.path);
+      else if (typeof rule?.operator === 'string' && Object.hasOwn(jsonAssertions, rule.operator)) validateJsonRule(rule);
       else validateFileRule(rule);
     }
   } else if (node.type === 'condition') {
