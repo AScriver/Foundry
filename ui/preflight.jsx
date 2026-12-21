@@ -2,6 +2,8 @@ import { useEffect, useRef, useState } from 'react';
 import { CircleCheck, CircleAlert, Loader, ScanLine, WandSparkles, Terminal } from 'lucide-react';
 import { api } from './common';
 import { allNodes, checks } from '../shared/blueprint.mjs';
+import { repairWorkflow } from '../shared/repair-workflow.mjs';
+import { RepairMemory } from './repair-strategy';
 import './preflight.css';
 
 const bytes = (count) =>
@@ -20,12 +22,12 @@ export function Preflight({ factory, onApply, onResult, applyLabel = 'Use sugges
   const notify = useRef(onResult);
   notify.current = onResult;
   const signature = JSON.stringify([
+    factory.id, factory.learnRepairs, factory.repairMemoryId,
+    factory.repairMode, factory.repair, factory.maxRepairs,
     factory.source,
     factory.ref,
-    factory.scope, factory.guards, factory.verification,
-    allNodes(factory)
-      .filter((n) => n.type === 'check')
-      .map((n) => [n.id, n.name, n.checks, n.argv]),
+    factory.scope, repairWorkflow(factory),
+    allNodes(factory).filter(n => n.type === 'check').map(n => n.name),
   ]);
   useEffect(() => {
     setReport(null);
@@ -118,6 +120,7 @@ export function Preflight({ factory, onApply, onResult, applyLabel = 'Use sugges
               {text}
             </p>
           ))}
+          <RepairMemory factory={factory} memory={report.repairMemory} />
           {report.updates.length > 0 && (
             <div className="pf-proposal">
               <strong>Suggested verification</strong>

@@ -99,9 +99,7 @@ function verified(v, sourceRevision, patchId) {
   );
 }
 
-export function evaluateImprovement(run, project = false) {
-  const { workMs, waitMs, tokens, partial, repairs, retries } = summarizeRun(run);
-  const metrics = { workMs, waitMs, tokens, partial, repairs, retries };
+function deliveryEvidence(run) {
   const blockers = [];
   const { factory, results = {}, approval, sourceRevision } = run;
   const nodes = allNodes(factory);
@@ -162,6 +160,35 @@ export function evaluateImprovement(run, project = false) {
   const docs = afterWriter.findLast((n) => n.type === 'condition' && n.target === 'docs');
   if (!checks.includes('changes')) blockers.push('Check patch integrity after the final edit.');
   const code = !docs || results[docs.id].branch !== 'yes';
+  return { blockers, patchId, step, writer, afterWriter, checks, code };
+}
+
+// A normal delivery need not have commissioned a before/after improvement
+// study. It still needs counted post-edit tests, independent review and a
+// current approval on the delivered patch. Never relax a configured profile.
+export function verifiedRepair(run, { writerId, fromId, check }) {
+  const proof = deliveryEvidence(run);
+  const blocker = byId(proof.afterWriter, fromId);
+  if (proof.blockers.length || proof.writer?.id !== writerId || !blocker) return false;
+  // Green sibling tests cannot stand in for the failing suite when it
+  // subsequently discovers zero tests, skips all cases or changes reporter.
+  if (check && (!blocker.checks?.includes(check) || run.results[fromId].skippedChecks?.includes(check)))
+    return false;
+  if ((check === 'tests' || (check === 'command' && testRunner(blocker.argv))) &&
+      !positive(run.results[fromId].testCounts?.[check])) return false;
+  if (run.factory.fullVerification || run.factory.verification)
+    return evaluateImprovement(run, !run.factory.fullVerification).eligible;
+  return run.baseline?.status !== 'failed' && proof.afterWriter.some(node =>
+    node.type === 'check' && node.checks.some(check =>
+      (check === 'tests' || (check === 'command' && testRunner(node.argv))) &&
+      positive(run.results[node.id].testCounts?.[check])));
+}
+
+export function evaluateImprovement(run, project = false) {
+  const { workMs, waitMs, tokens, partial, repairs, retries } = summarizeRun(run);
+  const metrics = { workMs, waitMs, tokens, partial, repairs, retries };
+  const { factory, results = {}, sourceRevision } = run;
+  const { blockers, patchId, step, afterWriter, checks, code } = deliveryEvidence(run);
   if (!project && code && !checks.some((c) => ['tests', 'command'].includes(c)))
     blockers.push('Run project tests or a project command on the final code.');
   if (project) {

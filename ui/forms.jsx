@@ -234,9 +234,14 @@ function appliedChecks(updated) {
   return draft;
 }
 export function FactoryForm({ config, factory, close, save, create }) {
+  // A draft copied from another factory must not preview its repair history.
+  const [factoryId] = useState(() => create ? uid() : factory.id);
   const [name, setName] = useState(create ? '' : factory.name);
   const [template, setTemplate] = useState(create ? 'standard' : 'current');
   const [draft, setDraft] = useState(() => templateFor(template, factory));
+  const repairs = draft.repair !== false && (draft.maxRepairs ?? 1) > 0;
+  const adaptive = repairs && draft.repairMode !== 'direct';
+  const resetting = !create && draft.repairMemoryId !== factory.repairMemoryId;
   const [source, setSource] = useState(draft.source);
   const [ref, setRef] = useState(draft.ref || '');
   const [project, setProject] = useState(!!draft.source);
@@ -261,11 +266,12 @@ export function FactoryForm({ config, factory, close, save, create }) {
   }
   const view = useMemo(() => {
     const f = setWorkspace(draft, project ? source.trim() : '', ref);
+    f.id = factoryId;
     if (recommendation && recommendation.source === f.source && (recommendation.ref || '') === (f.ref || '') &&
         JSON.stringify(recommendation.scope) === JSON.stringify(f.scope))
       f.layers = copy(recommendation.layers);
     return f;
-  }, [draft, source, ref, project, recommendation]);
+  }, [draft, source, ref, project, recommendation, factoryId]);
   function changeTemplate(key) {
     const next = templateFor(key, factory);
     setTemplate(key);
@@ -280,7 +286,6 @@ export function FactoryForm({ config, factory, close, save, create }) {
     const f = { ...copy(view), name: name.trim() };
     if (project && !f.source) throw new Error('Enter an absolute local repository path.');
     if (create) {
-      f.id = uid();
       if (template !== 'current') bindStarterProfiles(next, f);
       next.factories.push(f);
     } else next.factories = next.factories.map(item => item.id === f.id ? f : item);
@@ -441,10 +446,10 @@ export function FactoryForm({ config, factory, close, save, create }) {
           />
         </Field>
       </div>
-      {draft.repair !== false && (draft.maxRepairs ?? 1) > 0 && (
+      {repairs && (
         <Toggle
           label="Adaptive repairs"
-          value={draft.repairMode !== 'direct'}
+          value={adaptive}
           set={(enabled) => setDraft({ ...draft, repairMode: enabled ? 'adaptive' : 'direct' })}
           hint={draft.repairMode === 'direct'
             ? 'Direct retries send the latest failure back to the writer without changing strategy.'
@@ -452,6 +457,30 @@ export function FactoryForm({ config, factory, close, save, create }) {
               ? 'One repair is available. Allow two or more for a change of strategy if the first fix fails.'
               : 'Repeated failures can send work back to a read-only planner once. The repair limit, token budget and review reserve still apply.'}
         />
+      )}
+      {(adaptive || resetting) && (
+        <div className="repair-learning">
+          {adaptive && (
+            <Toggle
+              label="Learn from past repairs"
+              value={draft.learnRepairs !== false}
+              set={learnRepairs => setDraft({ ...draft, learnRepairs })}
+              hint="Use verified results from matching live runs to choose a first repair. No extra attempts or automatic approvals."
+            />
+          )}
+          {resetting ? (
+            <div className="row wrap">
+              <small>Saving starts fresh for this factory. Run history stays intact.</small>
+              <button type="button" onClick={() => setDraft({ ...draft, repairMemoryId: factory.repairMemoryId })}>
+                Undo reset
+              </button>
+            </div>
+          ) : !create && draft.learnRepairs !== false && (
+            <button type="button" onClick={() => setDraft({ ...draft, repairMemoryId: uid() })}>
+              Reset repair learning
+            </button>
+          )}
+        </div>
       )}
       <Toggle
           value={!!view.fullVerification || !!view.verification || !!draft.requireApproval}

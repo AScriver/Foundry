@@ -549,6 +549,11 @@ function validateFactoryOptions(f) {
     );
   if (f.repairMode !== undefined)
     ensure(['adaptive', 'direct'].includes(f.repairMode), 'Choose adaptive or direct repairs.');
+  if (f.learnRepairs !== undefined)
+    ensure(typeof f.learnRepairs === 'boolean', 'Choose whether to learn from past repairs.');
+  if (f.repairMemoryId !== undefined)
+    ensure(typeof f.repairMemoryId === 'string' && /^[a-zA-Z0-9_-]{1,64}$/.test(f.repairMemoryId),
+      'Invalid repair history identifier.');
   if (f.tokenBudget !== undefined)
     ensure(
       Number.isSafeInteger(f.tokenBudget) && f.tokenBudget >= 0 && f.tokenBudget <= 100_000_000,

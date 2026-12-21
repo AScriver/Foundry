@@ -6,7 +6,7 @@ import { verificationPlan } from '../shared/verification.mjs';
 import { api, Dialog, Info, IconButton, Field, Status, stamp, time, duration, Problem, fileLink } from './common';
 import { quickCoverage } from '../shared/blueprint.mjs';
 import { FilesPanel, nodeInfo } from './floor';
-import { RepairHistory, RepairStrategy } from './repair-strategy';
+import { RepairHistory, RepairMemory, RepairStrategy } from './repair-strategy';
 import { colors, Sprite } from './sprites';
 
 export function Agents({ config, open, locked }) {
@@ -432,7 +432,7 @@ export function Details({ run, open, close, node, file, onDecision, gate: review
         )}
         {run.repairs != null && (
           <code>
-            {run.repairs} repairs · {run.retryCount || 0} resumes
+            {run.repairs} {run.repairs === 1 ? 'repair' : 'repairs'} · {run.retryCount || 0} {run.retryCount === 1 ? 'resume' : 'resumes'}
           </code>
         )}
       </div>
@@ -446,6 +446,7 @@ export function Details({ run, open, close, node, file, onDecision, gate: review
           ))}
         </section>
       )}
+      <RepairMemory factory={run.factory} memory={run.repairMemory} frozen />
       <RepairHistory run={run} />
       {!!run.decisions?.length && (
         <details>
@@ -614,6 +615,11 @@ export function Guide({ close }) {
           Enable Adaptive repairs in Factory settings and allow at least two attempts. If the same check blocks
           a writer again, Foundry can change the approach or revisit the plan before the next edit. Inspect the
           return wire or Run details to see what triggered the change. A new plan does not replace verification.
+        </p>
+        <p>
+          Learn from past repairs lets this factory try a proven approach earlier on a matching project.
+          Scan the project to inspect the evidence, or open Run details for the history available when that job
+          began. Reset repair learning in Factory settings to start fresh without deleting past runs.
         </p>
         <p>
           Use the ⋯ Factory tools menu for named versions, reusable blocks, test cases and lessons. Every save

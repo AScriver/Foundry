@@ -25,3 +25,55 @@
   margin-inline-start: auto;
   font-family: var(--mono);
 }
+.repair-learning {
+  display: grid;
+  justify-items: start;
+  gap: 8px;
+  margin-inline-start: 7px;
+  padding-inline-start: 19px;
+  border-inline-start: 1px solid #3a3d46;
+}
+.repair-learning button {
+  height: 28px;
+  padding-inline: 9px;
+  font-size: 12px;
+}
+.repair-memory {
+  width: 100%;
+  color: #d9dce5;
+  overflow-wrap: anywhere;
+}
+.repair-route,
+.repair-decision {
+  margin-top: 7px;
+  padding-top: 8px;
+  border-top: 1px solid #383b45;
+}
+.repair-route {
+  display: grid;
+  gap: 5px;
+}
+.repair-memory p,
+.repair-route details,
+.repair-decision p {
+  font-size: 12px;
+}
+.repair-route .preferred {
+  color: var(--good);
+}
+.repair-score {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 9px;
+  align-items: baseline;
+  justify-content: space-between;
+  font-size: 12px;
+}
+.repair-score code {
+  font-family: var(--mono);
+}
+.repair-route details {
+  padding: 0;
+  background: none;
+  border: none;
+}

@@ -173,6 +173,8 @@ const server = createServer(async (req, res) => {
         res.once('close', () => controller.abort());
         const report = await preflight(data.factory, {
           installation: base,
+          repairMemory: engine.repairMemory,
+          agents: engine.config.agents,
           runRoot: join(engine.root, 'runs'),
           baseline: data.baseline === true,
           trustHost: data.trustHost === true,

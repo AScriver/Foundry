@@ -55,6 +55,7 @@ Foundry works in a separate snapshot. Uncommitted edits and untracked files stay
 - **[Plan work](docs/operator-guide.md#plan-work)** — split a large feature into dependent steps or run independent changes in parallel.
 - **[Run and recover](docs/operator-guide.md#run-and-recover)** — schedule tasks, limit retries and resume interrupted work.
 - **[Adaptive repairs](docs/operator-guide.md#adaptive-repairs)** — recognize repeated failures, revisit the plan and recheck the patch without increasing the run budget.
+- **[Project repair history](docs/operator-guide.md#learn-from-past-repairs)** — use verified outcomes from similar jobs to pick a better first repair. Inspect the evidence or reset the preference without deleting earlier runs.
 - **[Review results](docs/operator-guide.md#review-results)** — inspect evidence, deliver patches and compare workflow revisions.
 - **[Improve a project](docs/operator-guide.md#improve-a-project)** — investigate recurring faults and verify that a regression test catches the original failure.
 

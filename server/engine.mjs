@@ -27,7 +27,8 @@ import { cleanUsage, rejectedBeforeDispatch } from '../shared/metrics.mjs';
 import { prepareWorkspace, runCheck, createPatch } from './workspace.mjs';
 import { runCodex } from './codex.mjs';
 import { fixtureRepair } from './fixture-rule.mjs';
-import { chooseStrategy, describeBlockers, repairGuidance, reviewGuidance } from './repair-strategy.mjs';
+import { chooseStrategy, describeBlockers, finalBlocker, repairGuidance, reviewGuidance } from './repair-strategy.mjs';
+import { RepairMemory } from './repair-memory.mjs';
 import { classifyCheck } from './baselines.mjs';
 import { preflightWorkspace } from './preflight.mjs';
 import { isSelfProject } from './self-project.mjs';
@@ -161,6 +162,7 @@ export class FactoryEngine {
     this.config = existsSync(this.configPath) ? validateConfig(read(this.configPath)) : defaultConfig();
     if (!existsSync(this.configPath)) store(this.configPath, this.config);
     this.history = [];
+    this.repairMemory = new RepairMemory();
     for (const id of readdirSync(join(root, 'runs'))) {
       if (!/^[\da-f-]{36}$/.test(id)) continue;
       const path = join(root, 'runs', id, 'run.json');
@@ -188,6 +190,7 @@ export class FactoryEngine {
         store(path, r);
       }
       this.history.push(badge(r));
+      this.repairMemory.record(r);
     }
     this.history.sort((a, b) => (b.resumed || b.started).localeCompare(a.resumed || a.started));
   }
@@ -340,6 +343,7 @@ export class FactoryEngine {
     return this.dispatch(r, dir);
   }
   dispatch(r, dir, retryStep, increase, manual) {
+    if (retryStep !== undefined) this.repairMemory.invalidate(r);
     const job = new Job(this, r, dir);
     job.project = this.projectKey(r.factory, r.mode);
     if (r.mode === 'live') {
@@ -738,6 +742,8 @@ class Job {
         const reason = 'Repair limit reached. ' + failures.map(({ n }) => n.name).join(', ') +
           ' still blocked the patch; no extra edits or approval were authorized.';
         r.recoveryStop = { reason, round: r.repairs, limit: this.maxRepairs };
+        if (failures.length === 1)
+          r.recoveryStop.context = finalBlocker(r, targets[0], failures[0].n.id);
         this.log('Recovery', reason, 'warn');
       }
       return;
@@ -913,6 +919,7 @@ class Job {
       this.engine.detach(this);
       this.engine.parked.delete(r.id);
       this.finishRun();
+      this.engine.repairMemory.record(r);
     }
   }
 
@@ -1123,6 +1130,9 @@ class Job {
       r.checkout = workspace.checkout;
       r.workspace = this.cwd;
       r.sourceRevision = workspace.revision;
+      // Resolve the physical checkout before looking up history. A resumed
+      // job retains its original snapshot even if other jobs have finished.
+      if (!r.retryCount) r.repairMemory = this.engine.repairMemory.snapshot(r);
     }
     if (this.s.preflightWorkspace) {
       const report = await this.s.preflightWorkspace(this.cwd, r.factory, signal);
@@ -1317,8 +1327,10 @@ class Job {
             (result.testCounts ??= {})[check] = commandPasses(check, n.argv, report);
           lines.push(name + '\n' + clip(report, 4000));
           result.text = lines.join('\n\n');
-          if (report.startsWith('Skipped:')) log(name + ' · ' + report, 'warn');
-          else log(name + ' passed.', 'success');
+          if (report.startsWith('Skipped:')) {
+            (result.skippedChecks ??= []).push(check);
+            log(name + ' · ' + report, 'warn');
+          } else log(name + ' passed.', 'success');
         } catch (e) {
           const classification = classifyCheck(r.baseline, n, check, e);
           result.failedCheck = check;

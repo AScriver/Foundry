@@ -150,6 +150,19 @@ For a metered run, Foundry sets aside the review reserve and estimates whether a
 
 Open **Run history** and select a repair wire or inspect a node attempt to see the reason and route. The report includes the strategy history. A new attempt reruns downstream checks and review. Switching branches cannot erase a failed check or reviewer. Human decisions, environment failures and pre-existing baseline failures do not become permission to keep editing. When the limit is reached the run stops; a diagnostic patch is not approved work.
 
+### Learn from past repairs
+
+**Factory settings → Learn from past repairs** is on by default with adaptive repairs. For example, suppose two different tasks passed the tests but failed review. A targeted edit failed again on both, while a new plan led to an approved patch each time. The next matching review can go straight to the planner on the **first repair**. The initial edit still runs normally. If the planner is unavailable or too expensive, Foundry keeps the usual first repair.
+
+Select **Scan project → Project repair history** to see the current evidence. In **Run details**, the same panel shows the snapshot that the run started with. Expand **Contributing runs** to identify the source jobs. The repair card explains when Foundry used a preference or kept the default. A job already underway does not learn from a concurrent job that finishes later.
+
+- **What matches:** the same local Git checkout, configured reference, snapshot scope, factory, workflow, assigned agent settings, writer, active route and blocking check or reviewer. A review that contradicts passing tests is a separate case. Ordinary commits and canvas movements keep the history. A replacement clone or different scope does not. The bundled example is separate. A reference of `HEAD` remains `HEAD` when you switch branches; set a named reference to keep branch histories apart.
+- **What counts:** only the final repair gets credit for a changed patch with fresh checks, counted tests, independent PASS, approval and completed handoff. Configured project or full verification must also pass. A miss means the matching check or reviewer blocked the same writer again. Earlier misses remain misses even if a later tactic worked. Skipped checks, operator substitutions, resumes, ambiguous multi-writer repairs, previews and budget stops do not earn wins.
+- **When the choice changes:** Foundry uses up to eight recent distinct tasks for a matching case. Repeating the same brief and criteria does not add votes. The default must have missed at least twice. A challenger needs at least two verified wins, more wins than misses, and a win on its latest recorded use. It must beat the default and all other eligible alternatives using `(wins + 1) / (wins + misses + 2)`. A tie keeps the default. A new matching miss suspends the preference. These are observed outcomes, not a guarantee.
+- **Controls:** turn learning off to keep only within-run adaptation. **Reset repair learning → Save changes** starts a fresh history for this factory without deleting run records. Existing jobs and saved versions retain their original settings. Foundry rebuilds the local index from runs with recorded repair context; older runs without it do not count. Prior prompts, source code and diagnostic text are not copied into the next job by this feature.
+
+Learning does not train the underlying model, edit a factory, loosen checks, raise a budget or grant approval.
+
 ### Run limits
 
 **Token budget** uses cumulative reported usage, including cached input once. A response can cross the threshold before the meter stops the run. This is not a hard billing cap. Set a review reserve to leave room for independent review. After a measured budget stop, **Resume** can accept a higher total and a reason. It preserves the edits, not a running model session.

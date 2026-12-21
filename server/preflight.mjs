@@ -359,7 +359,7 @@ async function runBaseline(cwd, report, signal, profile, trustHost) {
 }
 
 /** Scan a disposable checkout, never a developer's working tree. */
-export async function preflight(factory, { baseline = false, signal, expectedRevision, installation, runRoot, trustHost = false } = {}) {
+export async function preflight(factory, { baseline = false, signal, expectedRevision, installation, runRoot, trustHost = false, repairMemory, agents } = {}) {
   signal?.throwIfAborted();
   const root = await realpath(tmpdir());
   let dir;
@@ -377,8 +377,9 @@ export async function preflight(factory, { baseline = false, signal, expectedRev
     if (factory.fullVerification && !await isSelfProject({ installation, source: factory.source }))
       throw new Error('Full verification requires a linked worktree of this Foundry installation.');
     dir = await mkdtemp(path.join(root, 'foundry-preflight-'));
-    const { cwd } = await prepareWorkspace(dir, factory.source, signal, factory.ref, expectedRevision, factory.scope);
+    const { cwd, checkout, revision } = await prepareWorkspace(dir, factory.source, signal, factory.ref, expectedRevision, factory.scope);
     const report = await preflightWorkspace(cwd, factory, signal);
+    if (report.ok && repairMemory) report.repairMemory = repairMemory.snapshot({ factory, agents, checkout, sourceRevision: revision });
     if (baseline === true) await runBaseline(cwd, report, signal, factory.verification, trustHost);
     return report;
   } catch (error) {
