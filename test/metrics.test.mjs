@@ -131,9 +131,75 @@ test('live metrics exclude simulations and unfinished or abandoned work; operato
   assert.equal(live.successes, 1);
   assert.equal(live.firstPass, 1);
   assert.equal(live.tokens, 72);
+  assert.equal(live.agentUsage[0].tokens, 72);
+  assert.deepEqual(analyzeRuns(records, 'preview').agentUsage, []);
   assert.equal(analyzeRuns(records, 'preview').tokens, null);
   assert.equal(analyzeRuns(records, 'preview').runs.length, 1);
   assert.equal(analyzeRuns(records, 'live', 'unknown').runs.length, 0);
+});
+
+test('agent totals follow repair history, including failed and invalidated attempts but not skips', () => {
+  const failed = step(0, 3, 'failed', { usage: { ...usage, extra: 'private tool output' } });
+  const skipped = step(3, 4, 'skipped', { previous: failed, usage });
+  const repaired = run({
+    results: { work: step(5, 10, 'completed', { previous: skipped, usage }), check: step(10, 12, 'failed', { usage }) },
+    invalidated: { work: failed },
+  });
+  const pending = run({ id: 'pending', status: 'failed', results: {}, invalidated: { work: skipped } });
+  assert.equal(pending.tokens, 24);
+  const rows = analyzeRuns([repaired, pending]).agentUsage;
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].attempts, 3);
+  assert.equal(rows[0].tokens, 72);
+  assert.equal(rows[0].cached, 45);
+  assert.equal(rows[0].partial, false);
+  assert.doesNotMatch(JSON.stringify([rows, repaired.nodes]), /private|Add a test/);
+});
+
+test('unknown usage stays distinct from measured zero and partial rows link to measured runs', () => {
+  const missing = run({ id: 'unknown', finished: at(40), results: { work: step(0, 1) } });
+  const zero = run({
+    id: 'zero',
+    results: { work: step(0, 1, 'completed', { usage: { input_tokens: 0, output_tokens: 0, cached_input_tokens: 0 } }) },
+  });
+  const [unknown] = analyzeRuns([missing]).agentUsage;
+  assert.equal(unknown.tokens, null);
+  assert.equal(unknown.cached, null);
+  assert.equal(unknown.runId, 'unknown');
+  assert.equal(unknown.partial, true);
+  assert.equal(analyzeRuns([zero]).agentUsage[0].partial, false);
+  const [partial] = analyzeRuns([missing, zero]).agentUsage;
+  assert.equal(partial.tokens, 0);
+  assert.equal(partial.cached, 0);
+  assert.equal(partial.measured, 1);
+  assert.equal(partial.attempts, 2);
+  assert.equal(partial.partial, true);
+  assert.equal(partial.runId, 'zero');
+});
+
+test('agent ranking groups by factory and node IDs across revisions and respects the live filter', () => {
+  const other = run({
+    id: 'other',
+    factory: {
+      id: 'b',
+      name: 'Alpha',
+      layers: [{ nodes: ['work', 'edit'].map((id) => ({ id, type: 'agent', name: 'Writer' })) }],
+    },
+    results: {
+      work: step(0, 2, 'completed', { usage }),
+      edit: step(2, 4, 'completed', { usage: { input_tokens: 50, output_tokens: 2 } }),
+    },
+  });
+  const records = [run(), run({ revision: 2 }), other];
+  const rows = analyzeRuns(records).agentUsage;
+  assert.deepEqual(rows.map((r) => [r.factoryId, r.nodeId, r.tokens]), [
+    ['b', 'edit', 52],
+    ['factory-a', 'work', 48],
+    ['b', 'work', 24],
+  ]);
+  assert.equal(rows[0].cached, null);
+  assert.equal(rows[0].partial, true);
+  assert.deepEqual(analyzeRuns(records, 'live', 'factory-a').agentUsage, [rows[1]]);
 });
 
 test('actionable failure categories never carry raw tool output into future guidance', () => {

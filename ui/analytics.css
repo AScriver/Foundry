@@ -316,6 +316,38 @@
   display: block;
   margin-top: 3px;
 }
+.an-usage td .an-coverage {
+  color: #edbd76;
+}
+@media (max-width: 630px) {
+  .an-usage thead {
+    display: none;
+  }
+  .an-usage tbody tr {
+    display: grid;
+    grid-template-columns: 1fr auto;
+    align-items: center;
+    padding: 8px 0;
+  }
+  .an-usage td {
+    padding: 4px;
+  }
+  .an-usage td:first-child {
+    min-width: 0;
+  }
+  .an-usage td:last-child {
+    grid-area: 1 / 2;
+  }
+  .an-usage td[data-label] {
+    grid-column: 1 / -1;
+    display: flex;
+    justify-content: space-between;
+  }
+  .an-usage td[data-label]::before {
+    content: attr(data-label);
+    color: var(--muted);
+  }
+}
 .an-time {
   justify-content: flex-end;
   gap: 0;

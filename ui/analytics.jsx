@@ -311,6 +311,54 @@ function Lessons({ data, config, select, onLearn }) {
   );
 }
 
+function AgentUsage({ rows, select }) {
+  if (!rows.length) return null;
+  return (
+    <section className="an-card an-panel">
+      <h3>Tokens by agent</h3>
+      <small>Input + output, including cached input. Partial totals include only reported usage.</small>
+      <div className="an-scroll">
+        <table className="an-table an-usage">
+          <thead>
+            <tr>
+              <th>Agent node · Factory</th>
+              <th>Attempts</th>
+              <th>Tokens</th>
+              <th>Cached input</th>
+              <th>Run</th>
+            </tr>
+          </thead>
+          <tbody>
+            {rows.map((row) => (
+              <tr key={row.key}>
+                <td>
+                  <b>{row.name}</b>
+                  <small>{row.factory}</small>
+                  {row.partial && (
+                    <small className="an-coverage">
+                      {!row.measured ? 'Usage unknown' : row.measured === row.attempts
+                        ? 'Partial cache data'
+                        : `Partial · ${row.measured}/${row.attempts} measured`}
+                    </small>
+                  )}
+                </td>
+                <td data-label="Attempts">{number(row.attempts)}</td>
+                <td data-label="Tokens"><b>{number(row.tokens)}</b></td>
+                <td data-label="Cached input">{number(row.cached)}</td>
+                <td>
+                  <button className="ghost" onClick={() => select(row.runId)}>
+                    Open run <ArrowUpRight />
+                  </button>
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </section>
+  );
+}
+
 function NodeTable({ rows, select }) {
   const [sort, setSort] = useState('failures');
   const max = Math.max(1, ...rows.map((n) => n.medianMs));
@@ -678,6 +726,7 @@ export function Analytics({ config, select, onLearn, onReplay, onCases }) {
                   <RunTrend data={data} select={select} live={live} />
                   {live && <Lessons data={data} config={config} select={select} onLearn={onLearn} />}
                 </div>
+                {live && <AgentUsage rows={data.agentUsage} select={select} />}
                 <NodeTable rows={data.nodes} select={select} />
               </>
             )}

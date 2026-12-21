@@ -74,7 +74,9 @@ export function summarizeRun(r) {
     }
     const writer =
       node.type === 'agent' && r.agents?.some((a) => a.id === node.agentId && a.access === 'workspace-write');
-    for (let step = r.results?.[node.id]; step; step = step.previous) {
+    // Redispatch moves the invalidated result into final.previous.
+    const history = final ?? (node.type === 'agent' ? r.invalidated?.[node.id] : null);
+    for (let step = history; step; step = step.previous) {
       if (step.status === 'skipped') continue;
       if (step.attempt > 1 || attempts.length) repeated = true;
       if (node.type === 'gate' && ['completed', 'rejected', 'revised'].includes(step.status)) {
@@ -84,12 +86,17 @@ export function summarizeRun(r) {
           },
         );
       }
+      const attempt = { status: step.status, ms: span(step.started, step.finished) };
       if (step.usage && finite(step.usage.input_tokens) && finite(step.usage.output_tokens)) {
-        tokens += count(step.usage.input_tokens) + count(step.usage.output_tokens);
+        const total = count(step.usage.input_tokens) + count(step.usage.output_tokens);
+        tokens += total;
         cached += count(step.usage.cached_input_tokens);
         measured++;
+        if (node.type === 'agent' && r.mode === 'live') {
+          attempt.tokens = total;
+          if (finite(step.usage.cached_input_tokens)) attempt.cached = count(step.usage.cached_input_tokens);
+        }
       } else if (node.type === 'agent') missingUsage++;
-      const attempt = { status: step.status, ms: span(step.started, step.finished) };
       if (step.status === 'failed')
         attempt.reason = ['regression', 'existing', 'environment'].includes(step.failureClass)
           ? step.failureClass
@@ -205,6 +212,41 @@ function rankNodes(runs) {
     .sort((a, b) => b.failed - a.failed || b.medianMs - a.medianMs);
 }
 
+function rankAgentUsage(runs) {
+  const groups = new Map();
+  for (const run of runs) {
+    for (const node of run.nodes) {
+      if (node.type !== 'agent') continue;
+      const key = JSON.stringify([run.factoryId, node.id]);
+      if (!groups.has(key))
+        groups.set(key, {
+          key,
+          factoryId: run.factoryId,
+          factory: run.name,
+          nodeId: node.id,
+          name: node.name,
+          runId: run.id,
+          attempts: 0,
+          measured: 0,
+          tokens: null,
+          cached: null,
+          partial: false,
+        });
+      const row = groups.get(key);
+      for (const attempt of node.attempts) {
+        row.attempts++;
+        if (!finite(attempt.cached)) row.partial = true;
+        if (!finite(attempt.tokens)) continue;
+        if (!row.measured) row.runId = run.id;
+        row.measured++;
+        row.tokens = (row.tokens ?? 0) + attempt.tokens;
+        if (finite(attempt.cached)) row.cached = (row.cached ?? 0) + attempt.cached;
+      }
+    }
+  }
+  return [...groups.values()].sort((a, b) => (b.tokens ?? -1) - (a.tokens ?? -1));
+}
+
 function eligible(records, mode, factoryId) {
   const scope = records.filter((r) => r.mode === mode && (!factoryId || r.factoryId === factoryId));
   const runs = scope
@@ -220,6 +262,7 @@ export function analyzeRuns(records, mode = 'live', factoryId = '') {
     runs,
     excluded,
     nodes: rankNodes(runs),
+    agentUsage: mode === 'live' ? rankAgentUsage(runs) : [],
     successes: runs.filter(success).length,
     firstPass: runs.filter((r) => r.firstPass).length,
     repairs: sum(runs, (r) => r.repairs),
