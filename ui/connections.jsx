@@ -454,7 +454,7 @@ export function WireLayer({ points, bounds, edges, run, edit, draw, feedback, in
                   : 'passed'
                 : '';
         const full = repair
-          ? 'Repair'
+          ? edge.label || 'Repair'
           : edge.label || (edge.when !== 'success' || peers.length > 1 ? short[edge.when] : '');
         const max = Math.max(3, Math.floor((Math.min(style.space, 146) - 10) / 6));
         const text = full.length > max ? full.slice(0, max - 1) + '…' : full;

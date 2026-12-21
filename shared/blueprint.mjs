@@ -547,6 +547,8 @@ function validateFactoryOptions(f) {
       Number.isInteger(f.maxRepairs) && f.maxRepairs >= 0 && f.maxRepairs <= 3,
       'Choose 0–3 automatic repairs.',
     );
+  if (f.repairMode !== undefined)
+    ensure(['adaptive', 'direct'].includes(f.repairMode), 'Choose adaptive or direct repairs.');
   if (f.tokenBudget !== undefined)
     ensure(
       Number.isSafeInteger(f.tokenBudget) && f.tokenBudget >= 0 && f.tokenBudget <= 100_000_000,

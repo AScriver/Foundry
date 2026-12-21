@@ -410,7 +410,7 @@ export function FactoryForm({ config, factory, close, save, create }) {
           hint="Shared by automated retries and changes requested at a human gate."
         >
           <select
-            value={draft.repair ? (draft.maxRepairs ?? 1) : 0}
+            value={draft.repair === false ? 0 : (draft.maxRepairs ?? 1)}
             onChange={(e) =>
               setDraft({ ...draft, maxRepairs: Number(e.target.value), repair: e.target.value !== '0' })
             }
@@ -441,6 +441,18 @@ export function FactoryForm({ config, factory, close, save, create }) {
           />
         </Field>
       </div>
+      {draft.repair !== false && (draft.maxRepairs ?? 1) > 0 && (
+        <Toggle
+          label="Adaptive repairs"
+          value={draft.repairMode !== 'direct'}
+          set={(enabled) => setDraft({ ...draft, repairMode: enabled ? 'adaptive' : 'direct' })}
+          hint={draft.repairMode === 'direct'
+            ? 'Direct retries send the latest failure back to the writer without changing strategy.'
+            : (draft.maxRepairs ?? 1) === 1
+              ? 'One repair is available. Allow two or more for a change of strategy if the first fix fails.'
+              : 'Repeated failures can send work back to a read-only planner once. The repair limit, token budget and review reserve still apply.'}
+        />
+      )}
       <Toggle
           value={!!view.fullVerification || !!view.verification || !!draft.requireApproval}
           set={(requireApproval) => setDraft({ ...draft, requireApproval: !!view.verification || !!view.fullVerification || requireApproval })}

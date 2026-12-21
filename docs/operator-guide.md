@@ -133,6 +133,25 @@ By default one job executes at a time. Up to eight additional approvals can wait
 
 **Repair attempts per run** allows up to three shared attempts for automated retries and changes requested at a gate. A blocking reviewer must return **PASS**. An explicit **REVISE** or repairable check failure can trigger a return to the writer. A missing verdict or CLI setup failure is not a request to rewrite the code.
 
+### Adaptive repairs
+
+**Factory settings → Adaptive repairs** is on by default. Set **Repair attempts per run** to two or three to allow a change of approach after an unsuccessful repair. The setting does not raise the limit. Turn it off to send only the latest feedback directly to the writer.
+
+| Evidence during a live run | What Foundry does |
+| --- | --- |
+| First repairable failure | Ask the assigned writer to reproduce the issue and test neighboring cases. |
+| A reviewer rejects a patch despite passing tests upstream or alongside review on the same writer output | Ask the writer to check the assumption immediately against the contract or an independent local reference, including cases the reviewer did not mention. |
+| The same check or reviewer blocks the same writer again, the patch stays unchanged, or an earlier failed patch comes back | Carry forward the counterexamples and change tactics. When possible, replay the connected read-only planning step before the writer. Otherwise the writer reconsiders the approach directly. |
+| The new approach also fails, with an attempt left | Ask for a simpler implementation that preserves existing behavior and earlier fixes. |
+
+Foundry can return to planning automatically **once per run**. The preceding layer must contain one read-only agent, not a reviewer, whose completed output the writer used. The writer must be alone in its layer and the only repair target. The planner uses the existing model and workspace. A failed or empty plan, or a change to the patch during planning, blocks the edit even if a failure route exists. If you resume through an earlier approval gate, Foundry repeats the pending plan against the verified checkpoint. It charges that work to the same run.
+
+For a metered run, Foundry sets aside the review reserve and estimates whether another plan and edit fit using previous measured costs. If space is tight, the writer receives shorter context and smaller command outputs. Estimates can be wrong; no budget increase or additional repair is automatic.
+
+Open **Run history** and select a repair wire or inspect a node attempt to see the reason and route. The report includes the strategy history. A new attempt reruns downstream checks and review. Switching branches cannot erase a failed check or reviewer. Human decisions, environment failures and pre-existing baseline failures do not become permission to keep editing. When the limit is reached the run stops; a diagnostic patch is not approved work.
+
+### Run limits
+
 **Token budget** uses cumulative reported usage, including cached input once. A response can cross the threshold before the meter stops the run. This is not a hard billing cap. Set a review reserve to leave room for independent review. After a measured budget stop, **Resume** can accept a higher total and a reason. It preserves the edits, not a running model session.
 
 **Workspace commands per attempt** counts command starts, not completed commands. Zero disables this guard. The count resets on each attempt.

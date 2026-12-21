@@ -613,6 +613,52 @@ test('explicit repair target replays intervening stages, carries a bounded attem
   assert.equal(run.results.handoff, undefined);
 });
 
+test('the one-repair default factory challenges green tests running alongside a blocking reviewer', async t => {
+  let reviews = 0;
+  const { engine, request } = await fixture(t, {
+    runCheck: async (_, check) => check === 'tests' ? '6 Node test(s) passed.' : 'OK',
+    runCodex: async ({ prompt }) => {
+      if (prompt.includes('final standalone line') && !reviews++) return { text: 'Wrong units.\nREVISE' };
+      return { text: 'PASS' };
+    },
+  });
+  const run = engine.start(request);
+  await until(run, 'waiting');
+  assert.equal(run.repairs, 1);
+  assert.equal(run.feedback[0].strategy.signal, 'coverage');
+  assert.equal(run.feedback[0].strategy.passingTests, 6);
+  assert.equal(run.results.planJob.attempt, 1);
+  assert.match(run.results.code.prompt, /actual target platform/);
+  assert.equal(run.results.tests.attempt, 2);
+  assert.equal(reviews, 2);
+  engine.action(run.id, 'reject', run.gate);
+  await until(run, 'rejected');
+});
+
+test('a noisy check cannot crowd out feedback from an independent reviewer in the same layer', async t => {
+  let checks = 0, reviews = 0;
+  const { engine, request } = await fixture(t, {
+    runCheck: async () => {
+      if (!checks++) throw new Error('Noisy suite: ' + 'x'.repeat(9000) + ' last assertion');
+      return 'OK';
+    },
+    runCodex: async ({ prompt }) => {
+      if (prompt.includes('final standalone line') && !reviews++) return { text: 'Missing boundary.\nREVISE' };
+      return { text: 'PASS' };
+    },
+  });
+  const run = engine.start(request);
+  await until(run, 'waiting');
+  assert.equal(run.repairs, 1);
+  assert.equal(run.feedback.length, 1);
+  assert.ok(run.feedback[0].message.length <= 6000);
+  assert.match(run.results.code.prompt, /Noisy suite/);
+  assert.match(run.results.code.prompt, /last assertion/);
+  assert.match(run.results.code.prompt, /Missing boundary/);
+  engine.action(run.id, 'reject', run.gate);
+  await until(run, 'rejected');
+});
+
 test('two targeted writers receive independent feedback in a single recovery wave', async (t) => {
   let checks = 0,
     reviews = 0;
@@ -1618,6 +1664,9 @@ async function exhaustedReview(t, configure = () => {}, details = '') {
 test('explicit developer return replays the latest independent findings, routes, verifies and waits for fresh approval', async (t) => {
   const { engine, run, writers, action } = await exhaustedReview(t);
   assert.equal(run.repairs, 2);
+  assert.equal(run.feedback.at(-1).strategy.kind, 'replan');
+  assert.equal(run.results.planJob.attempt, 2);
+  assert.equal(run.recoveryStop.round, 2);
   assert.equal(developerReturn(run).writer.id, 'code');
   const ordinary = engine.retry(run.id);
   await until(ordinary, 'failed');
@@ -1630,9 +1679,10 @@ test('explicit developer return replays the latest independent findings, routes,
   assert.match(writers.at(-1), /Finding 4: missing coverage\.\nREVISE/);
   assert.equal(resumed.repairs, 2);
   assert.equal(resumed.retryCount, 2);
-  assert.equal(resumed.tokensUsed, 10);
+  assert.equal(resumed.tokensUsed, 11, 'includes the extra read-only replan');
   assert.equal(resumed.budgetLimit, 100);
-  assert.equal(resumed.results.planJob.attempt, 1);
+  assert.equal(resumed.results.planJob.attempt, 2, 'manual return must not replan again');
+  assert.equal(resumed.recoveryStop, undefined);
   assert.equal(resumed.results.classify.attempt, 4);
   assert.equal(resumed.results.tests.status, 'skipped');
   assert.equal(resumed.results.docsPatch.status, 'completed');
@@ -1644,7 +1694,137 @@ test('explicit developer return replays the latest independent findings, routes,
   await until(resumed, 'completed');
   const report = JSON.parse(engine.artifact(run.id, 'report').data);
   assert.deepEqual(report.retries.at(-1).returnToDeveloper, { ...action, writerId: 'code', step: 2 });
+  assert.deepEqual(report.recovery.map(f => f.strategy.kind), ['targeted', 'replan']);
   assert.notEqual(report.patchId, action.patchId);
+});
+
+test('a metered planning interruption survives restart without losing the pending writer or buying another repair', async t => {
+  let plans = 0, writes = 0, reviews = 0;
+  const { engine, request, reopen } = await fixture(t, {
+    managedWorkspace: true,
+    prepareWorkspace: async dir => {
+      const cwd = join(dir, 'workspace');
+      await mkdir(cwd);
+      await writeFile(join(dir, 'baseline'), 'test');
+      return { cwd, revision: 'frozen' };
+    },
+    createPatch: async () => 'patch ' + writes,
+    runUtility: async () => ({ branch: 'no', text: 'classified' }),
+    runCodex: async ({ access, prompt, onUsage }) => {
+      if (access === 'workspace-write') {
+        if (++writes === 3) {
+          assert.match(prompt, /finding_1/);
+          assert.match(prompt, /finding_2/);
+          assert.match(prompt, /revised_plan/);
+        }
+        return { text: 'done', usage: tokens(1) };
+      }
+      if (prompt.includes('final standalone line'))
+        return { text: ++reviews < 3 ? 'finding_' + reviews + '\nREVISE' : 'PASS', usage: tokens(1) };
+      if (++plans === 2) onUsage(tokens(10));
+      return { text: plans === 1 ? 'first_plan' : 'revised_plan', usage: tokens(1) };
+    },
+  });
+  const factory = { ...routedTemplate(), tokenBudget: 20, reviewReserve: 5 };
+  const run = engine.start({ ...request, snapshot: { factory, agents: engine.config.agents, revision: request.revision } });
+  await until(run, 'failed');
+  assert.equal(run.budgetStop, true);
+  assert.equal(run.repairs, 2);
+  assert.equal(run.tokensUsed, 15);
+  assert.equal(writes, 2);
+  const fresh = reopen();
+  assert.equal(fresh.get(run.id).tokensUsed, 15);
+  const resumed = fresh.retry(run.id, {tokenBudget: 35, reason: 'Test interrupted plan'});
+  await until(resumed, 'waiting');
+  assert.equal(resumed.tokensUsed, 18);
+  assert.equal(resumed.results.code.feedback.strategy.kind, 'replan');
+  assert.equal(resumed.results.planJob.replan.round, 2);
+  assert.equal(resumed.repairs, 2);
+  assert.equal(writes, 3);
+  assert.equal(reviews, 3);
+  assert.equal(resumed.feedback.length, 2);
+  fresh.action(run.id, 'reject', resumed.gate);
+  await until(resumed, 'rejected');
+});
+
+test('a failure edge cannot route a changed read-only replan checkpoint to the writer', async t => {
+  let altered = false, writes = 0;
+  const { engine, request } = await fixture(t, {
+    managedWorkspace: true,
+    createPatch: async () => altered ? 'unexpected edit' : 'patch ' + writes,
+    runUtility: async () => ({ branch: 'no', text: 'classified' }),
+    runCodex: async ({ access, prompt }) => {
+      if (access === 'workspace-write') writes++;
+      else if (prompt.includes('final standalone line')) return { text: 'Bad result\nREVISE' };
+      else if (writes) altered = true;
+      return { text: 'plan' };
+    },
+  });
+  const factory = routedTemplate();
+  factory.edges.push({ from: 'planJob', to: 'code', when: 'failure' });
+  validateConfig({ ...engine.config, factories: [factory] });
+  const run = engine.start({ ...request, snapshot: { factory, agents:engine.config.agents, revision:request.revision } });
+  await until(run, 'failed');
+  assert.equal(writes, 2);
+  assert.match(run.results.planJob.error, /Workspace changed/);
+  assert.equal(run.approval, undefined);
+  assert.equal(run.results.handoff, undefined);
+});
+
+test('resuming a partially written repair through an earlier gate refreshes its evidence-based plan', async t => {
+  const plans = [], edits = [];
+  let reviews = 0;
+  const { engine, request } = await fixture(t, {
+    managedWorkspace: true,
+    prepareWorkspace: async dir => {
+      const cwd = join(dir, 'workspace');
+      await mkdir(cwd);
+      await writeFile(join(dir, 'baseline'), 'test');
+      return { cwd, revision: 'frozen' };
+    },
+    createPatch: async () => 'patch ' + edits.length,
+    runUtility: async () => ({ branch: 'no', text: 'classified' }),
+    runCodex: async ({ access, prompt, onUsage }) => {
+      if (access === 'workspace-write') {
+        edits.push(prompt);
+        if (edits.length === 3) onUsage(tokens(9));
+        return { text: 'edit', usage: tokens(1) };
+      }
+      if (prompt.includes('final standalone line'))
+        return { text: ++reviews < 3 ? 'finding_' + reviews + '\nREVISE' : 'PASS', usage: tokens(1) };
+      plans.push(prompt);
+      return { text: 'plan_number_' + plans.length, usage: tokens(1) };
+    },
+  });
+  const factory = { ...routedTemplate(), tokenBudget: 20, reviewReserve: 5 };
+  const gate = { ...factory.layers[6].nodes[0], id: 'startGate', name: 'Before planning' };
+  factory.layers.splice(1, 0, { id: 'startLayer', name: 'Authorize', nodes: [gate] });
+  factory.edges[0].to = gate.id;
+  factory.edges.push({ from: gate.id, to: 'planJob', when: 'success' });
+  validateConfig({ ...engine.config, factories: [factory] });
+  const run = engine.start({ ...request, snapshot: { factory, agents: engine.config.agents, revision: request.revision } });
+  await until(run, 'waiting');
+  await engine.action(run.id, 'approve', gate.id, '', 1);
+  await until(run, 'failed');
+  assert.equal(run.budgetStop, true);
+  assert.equal(edits.length, 3);
+  assert.equal(run.tokensUsed, 15);
+  const resumed = engine.retry(run.id, { tokenBudget: 35, reason: 'Resume the same repair' });
+  await until(resumed, 'waiting');
+  assert.equal(resumed.gate, gate.id);
+  await engine.action(run.id, 'approve', gate.id, '', 2);
+  await until(resumed, 'waiting');
+  assert.equal(resumed.gate, 'signoff');
+  assert.equal(resumed.repairs, 2);
+  assert.equal(resumed.feedback.length, 2);
+  assert.equal(resumed.tokensUsed, 18);
+  assert.equal(plans.length, 3);
+  assert.match(plans[2], /finding_1/);
+  assert.match(plans[2], /finding_2/);
+  assert.match(edits[3], /plan_number_3/);
+  assert.equal(resumed.results.planJob.replan.patchId, run.checkpoint);
+  await engine.action(run.id, 'reject', resumed.gate);
+  await until(resumed, 'rejected');
 });
 
 test('developer return retains the terminal REVISE beyond the stored review excerpt', async (t) => {

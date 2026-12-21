@@ -54,6 +54,7 @@ Foundry works in a separate snapshot. Uncommitted edits and untracked files stay
 - **[Test the application](docs/project-verification.md)** — restore dependencies, run tests and check HTTP responses or browser behavior.
 - **[Plan work](docs/operator-guide.md#plan-work)** — split a large feature into dependent steps or run independent changes in parallel.
 - **[Run and recover](docs/operator-guide.md#run-and-recover)** — schedule tasks, limit retries and resume interrupted work.
+- **[Adaptive repairs](docs/operator-guide.md#adaptive-repairs)** — recognize repeated failures, revisit the plan and recheck the patch without increasing the run budget.
 - **[Review results](docs/operator-guide.md#review-results)** — inspect evidence, deliver patches and compare workflow revisions.
 - **[Improve a project](docs/operator-guide.md#improve-a-project)** — investigate recurring faults and verify that a regression test catches the original failure.
 

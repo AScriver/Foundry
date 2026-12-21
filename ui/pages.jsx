@@ -6,6 +6,7 @@ import { verificationPlan } from '../shared/verification.mjs';
 import { api, Dialog, Info, IconButton, Field, Status, stamp, time, duration, Problem, fileLink } from './common';
 import { quickCoverage } from '../shared/blueprint.mjs';
 import { FilesPanel, nodeInfo } from './floor';
+import { RepairHistory, RepairStrategy } from './repair-strategy';
 import { colors, Sprite } from './sprites';
 
 export function Agents({ config, open, locked }) {
@@ -144,6 +145,7 @@ function Attempt({ result, latest = true }) {
       </div>
       <Problem message={result.error} />
       {result.failureClass && <small>Failure type · {result.failureClass}</small>}
+      <RepairStrategy strategy={result.replan || result.feedback?.strategy} />
       {result.feedback?.message && <Info>Requested changes: {result.feedback.message}</Info>}
       {result.reason && <p>{result.reason}</p>}
       {result.text && <pre>{result.text}</pre>}
@@ -444,6 +446,7 @@ export function Details({ run, open, close, node, file, onDecision, gate: review
           ))}
         </section>
       )}
+      <RepairHistory run={run} />
       {!!run.decisions?.length && (
         <details>
           <summary>Decision history · {run.decisions.length}</summary>
@@ -607,6 +610,11 @@ export function Guide({ close }) {
       </details>
       <details>
         <summary>Iterate without losing evidence</summary>
+        <p>
+          Enable Adaptive repairs in Factory settings and allow at least two attempts. If the same check blocks
+          a writer again, Foundry can change the approach or revisit the plan before the next edit. Inspect the
+          return wire or Run details to see what triggered the change. A new plan does not replace verification.
+        </p>
         <p>
           Use the ⋯ Factory tools menu for named versions, reusable blocks, test cases and lessons. Every save
           creates a version. Active runs and queued tasks keep the factory and agents they started with. Undo and

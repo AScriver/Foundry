@@ -411,7 +411,8 @@ function compareFactory(old, latest, snap, config) {
     edits.length ? 'Edited: ' + edits.join(', ') : '',
     JSON.stringify(old.edges) !== JSON.stringify(latest.edges) ? 'Routes changed' : '',
     JSON.stringify(old.lessons || []) !== JSON.stringify(latest.lessons || []) ? 'Lessons changed' : '',
-    ['tokenBudget', 'reviewReserve', 'maxRepairs', 'requireApproval', 'fullVerification', 'repair'].some((k) => old[k] !== latest[k])
+    (old.repairMode ?? 'adaptive') !== (latest.repairMode ?? 'adaptive') ||
+      ['tokenBudget', 'reviewReserve', 'maxRepairs', 'requireApproval', 'fullVerification', 'repair'].some((k) => old[k] !== latest[k])
       ? 'Policy changed'
       : '',
     a.some(

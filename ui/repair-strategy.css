@@ -1,0 +1,27 @@
+.repair-strategy {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 5px;
+  padding: 10px 12px;
+  margin-block: 9px;
+  border-inline-start: 2px solid var(--orange);
+  background: #202127;
+  color: #d9dce5;
+  font-size: 13px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.repair-strategy strong,
+.repair-strategy .lucide {
+  color: var(--orange);
+}
+.repair-strategy.stopped {
+  border-color: var(--red);
+}
+.repair-strategy.stopped strong {
+  color: var(--red);
+}
+.repair-strategy .row small {
+  margin-inline-start: auto;
+  font-family: var(--mono);
+}

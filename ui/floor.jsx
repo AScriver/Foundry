@@ -39,6 +39,7 @@ import { IconButton, Status, time, active, fileLink, Dialog } from './common';
 import { RoutingDialog, ConnectionDialog, WireLayer, suggestedWire } from './connections';
 import { factoryHealth } from '../shared/health.mjs';
 import { Health } from './health';
+import { RepairStrategy } from './repair-strategy';
 import './designer.css';
 
 const icons = {
@@ -225,11 +226,14 @@ function repairLinks(factory, run) {
   if (run) {
     for (const entry of run.feedback || [])
       for (const from of entry.fromIds) {
-        const key = JSON.stringify([from, entry.to]);
-        if (!items.has(key)) items.set(key, { from, to: entry.to, when: 'repair', history: [] });
-        items.get(key).history.push(entry);
+        const to = entry.strategy?.plannerId || entry.to;
+        const key = JSON.stringify([from, to]);
+        if (!items.has(key)) items.set(key, { from, to, when: 'repair', history: [] });
+        const wire = items.get(key);
+        wire.label = entry.strategy?.label;
+        wire.history.push(entry);
       }
-  } else if (factory.repair && factory.maxRepairs !== 0) {
+  } else if (factory.repair !== false && factory.maxRepairs !== 0) {
     for (const node of allNodes(factory))
       if (node.repairTo) items.set(node.id, { from: node.id, to: node.repairTo, when: 'repair' });
   }
@@ -765,10 +769,12 @@ export function Floor({ factory, agents, run, open, onChange, cli, queueItems })
           close={() => show(null)}
         >
           {panel.edge.history.map((item) => (
-            <div key={item.time}>
+            <div key={item.to + ':' + item.attempt}>
               <b>
+                {item.strategy?.plannerId && (points.get(item.to)?.node.name || item.to) + ' · '}
                 Attempt {item.attempt} · {time(item.time)}
               </b>
+              <RepairStrategy strategy={item.strategy} />
               <pre>{item.message}</pre>
             </div>
           ))}

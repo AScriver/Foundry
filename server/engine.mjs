@@ -27,6 +27,7 @@ import { cleanUsage, rejectedBeforeDispatch } from '../shared/metrics.mjs';
 import { prepareWorkspace, runCheck, createPatch } from './workspace.mjs';
 import { runCodex } from './codex.mjs';
 import { fixtureRepair } from './fixture-rule.mjs';
+import { chooseStrategy, describeBlockers, repairGuidance, reviewGuidance } from './repair-strategy.mjs';
 import { classifyCheck } from './baselines.mjs';
 import { preflightWorkspace } from './preflight.mjs';
 import { isSelfProject } from './self-project.mjs';
@@ -723,26 +724,40 @@ class Job {
   }
   repair(step, failures) {
     const r = this.r;
-    if (!failures.length || r.repairs >= this.maxRepairs) return;
+    if (!failures.length || !this.maxRepairs) return;
     const targets = failures.map(({ n, error }) => {
       if (error.revise) return this.lastWriter();
       if (!error.repairable) return;
       return n.repairTo ? byId(this.nodes, n.repairTo) : this.layers[step - 1]?.nodes[0];
     });
     if (!targets.every((n) => this.isWriter(n) && r.results[n.id]?.status === 'completed')) return;
+    const adaptive = r.mode === 'live' && r.factory.repairMode !== 'direct' &&
+      failures.every(({ error }) => !error.revise && !error.fixtureAdvice);
+    if (r.repairs >= this.maxRepairs) {
+      if (adaptive) {
+        const reason = 'Repair limit reached. ' + failures.map(({ n }) => n.name).join(', ') +
+          ' still blocked the patch; no extra edits or approval were authorized.';
+        r.recoveryStop = { reason, round: r.repairs, limit: this.maxRepairs };
+        this.log('Recovery', reason, 'warn');
+      }
+      return;
+    }
     // A single failed layer can name several different writers. Replay once
     // from the earliest one, handing each writer only its own feedback.
     return this.nodes
       .filter((target) => targets.includes(target))
       .map((target) => {
         const feedback = failures.filter((_, i) => targets[i] === target);
-        return {
+        const messages = feedback.map(({ n, error }) => n.name + ': ' + (error.fixtureAdvice ?? error.message));
+        const entry = {
           to: target.id,
           fromIds: feedback.map(({ n }) => n.id),
-          message: clip(feedback.map(({ n, error }) => n.name + ': ' + (error.fixtureAdvice ?? error.message)).join('\n')),
+          message: adaptive ? describeBlockers(messages) : clip(messages.join('\n')),
           time: now(),
           attempt: r.results[target.id].attempt + 1,
         };
+        if (adaptive) entry.strategy = chooseStrategy(r, target, entry, this.maxRepairs, targets.every(n => n === target));
+        return entry;
       });
   }
   // Allocate once before dispatch so parallel workers cannot claim the same tokens.
@@ -808,6 +823,7 @@ class Job {
         }
         this.verifyingBudget = false;
         this.invalidate(i);
+        delete r.recoveryStop;
         if (manual) this.log('Engine', 'Operator returned work to developer: ' + manual.reason, 'warn');
       } else
         this.log(
@@ -827,18 +843,23 @@ class Job {
         const failures = results.flatMap((res, index) =>
           res.status === 'rejected' ? [{ n: nodes[index], error: res.reason }] : [],
         );
-        const stop = failures.find(({ error }) => error.budget);
+        // A recovery plan is a prerequisite, not an ordinary branch. A
+        // failure/always edge cannot turn a missing or altered plan into input.
+        const stop = failures.find(({ error, n }) => error.budget || r.results[n.id]?.replan);
         if (stop) throw stop.error;
         const feedback = this.repair(i, failures);
         if (feedback) {
           const writer = byId(this.nodes, feedback[0].to);
           r.repairs++;
           r.feedback.push(...feedback);
-          i = this.layers.findIndex((layer) => layer.nodes.includes(writer));
+          const startId = feedback[0].strategy?.plannerId ?? writer.id;
+          i = this.layers.findIndex(layer => layer.nodes.some(node => node.id === startId));
           this.invalidate(i);
+          for (const { strategy, to } of feedback) if (strategy)
+            this.log('Recovery', strategy.label + ' · ' + strategy.reason, 'warn', strategy.plannerId || to);
           this.log(
             'Engine',
-            'Repair ' + r.repairs + '/' + this.maxRepairs + ' · Returning feedback to ' + writer.name + '.',
+            'Repair ' + r.repairs + '/' + this.maxRepairs + ' · Returning feedback to ' + byId(this.nodes, startId).name + '.',
             'warn',
           );
           continue;
@@ -923,6 +944,15 @@ class Job {
     }
     return inputs;
   }
+  pendingFeedback(id, prior) {
+    const r = this.r;
+    const attempt = (prior?.attempt || 0) + 1;
+    const next = r.feedback.find(entry => entry.to === id && entry.attempt === attempt);
+    if (next) return next;
+    // A stop consumes an attempt number, not the pending repair.
+    if (prior?.feedback && (prior.budgetStop || (prior.feedback.strategy?.round === r.repairs &&
+        ['failed', 'interrupted'].includes(prior.status)))) return { ...prior.feedback, attempt };
+  }
   async dispatchNode(n) {
     const r = this.r,
       prior = r.invalidated[n.id];
@@ -945,14 +975,31 @@ class Job {
       log('Skipped · ' + result.reason);
       return;
     }
-    // A budget stop consumes an attempt number, not the pending repair.
-    const feedback = r.feedback.find((entry) => entry.to === n.id && entry.attempt === result.attempt)
-      ?? (prior?.budgetStop && prior.feedback ? { ...prior.feedback, attempt: result.attempt } : undefined);
+    const feedback = this.pendingFeedback(n.id, prior);
     if (feedback) result.feedback = feedback;
+    const replan = r.feedback.find(f => f.strategy?.plannerId === n.id && f.strategy.round === r.repairs &&
+      this.pendingFeedback(f.to, r.invalidated[f.to])?.strategy?.round === f.strategy.round);
+    if (replan) {
+      // On an explicit resume, an earlier gate may have invalidated the
+      // plan after the writer made a partial edit. Bind the replay to the
+      // verified resume checkpoint, leaving the original failure intact.
+      result.replan = r.invalidated[replan.to]?.feedback?.strategy?.round === r.repairs
+        ? { ...replan.strategy, patchId: r.checkpoint } : replan.strategy;
+    }
     log('Started' + (feedback ? ' · repair' : '') + (r.mode === 'preview' ? ' · simulation' : ''));
     try {
       if (n.type === 'gate') checkUsage(r);
       if (n.type === 'gate' || n.type === 'output') {
+        // Changing tactics or routing cannot make a blocking check disappear.
+        for (const entry of r.feedback) {
+          if (!entry.strategy) continue;
+          for (const id of entry.fromIds) {
+            const index = this.layers.findIndex(l => l.nodes.some(node => node.id === id));
+            if (index >= r.step) continue;
+            ensure(r.results[id]?.status === 'completed',
+              'Automatic repair requires a fresh ' + byId(this.nodes, id).name + ' pass.');
+          }
+        }
         // A changed route must not silently skip the review that requested work.
         for (const { returnToDeveloper: prior } of r.retries) {
           if (!prior) continue;
@@ -1111,14 +1158,25 @@ class Job {
     }
     result.maxCommands = agent.maxCommands ?? 0;
     result.commandsUsed = 0;
+    const strategy = result.feedback?.strategy;
     if (this.isWriter(n)) {
+      if (strategy?.plannerId) {
+        const plan = r.results[strategy.plannerId];
+        ensure(plan?.status === 'completed' && plan.replan?.round === strategy.round &&
+          result.inputs.some(input => input.id === strategy.plannerId && input.attempt === plan.attempt),
+          'Missing the required read-only recovery plan.');
+        const current = digest(await this.s.createPatch(this.cwd, this.signal, r.factory.scope));
+        ensure(current === r.checkpoint, 'Workspace changed before the repair. Start a fresh run.');
+      }
       delete r.approval;
       delete r.checkpoint;
       r.files = [];
     }
+    const replan = result.replan && r.feedback.find(f => f.strategy?.plannerId === n.id &&
+      f.strategy.round === result.replan.round);
     const context = result.inputs
       .filter((item) => item.id !== this.nodes[0].id)
-      .map((item) => item.outputName + ': ' + item.text)
+      .map((item) => item.outputName + ': ' + (strategy?.compact ? clip(item.text, 450) : item.text))
       .join('\n');
     const prompt = [
       'You are the ' +
@@ -1139,6 +1197,8 @@ class Job {
       'Acceptance criteria: ' + r.criteria,
       context ? 'Earlier reports:\n' + context : '',
       result.feedback ? 'Repair this existing attempt. Verification feedback:\n' + result.feedback.message : '',
+      repairGuidance(r, replan || result.feedback, !!replan),
+      reviewGuidance(r, n),
       n.review
         ? 'End with a final standalone line containing exactly PASS if acceptable, or REVISE if there are blockers.'
         : 'End with a concise handoff for the next step.',
@@ -1166,6 +1226,7 @@ class Job {
     const exhausted = () => counted >= allowance || r.tokensUsed >= limit - reserve;
     const job = {
       maxCommands: result.maxCommands,
+      ...(strategy?.compact && limit && { toolOutputTokenLimit: 1000 }),
       onCommand: (count) => {
         result.commandsUsed = count;
       },
@@ -1207,6 +1268,12 @@ class Job {
     result.text = clip(response.text, 20000);
     checkUsage(r);
     if (limit && (interrupted || counted > allowance || r.tokensUsed > limit - reserve)) throw interrupted || blocked();
+    if (replan) {
+      const current = digest(await this.s.createPatch(this.cwd, this.signal, r.factory.scope));
+      ensure(current === r.checkpoint && current === result.replan.patchId,
+        'Workspace changed during read-only replanning. Start a fresh run.');
+      ensure(response.text?.trim(), 'The planning pass did not return a new plan.');
+    }
     if (n.review) {
       const verdict = reviewVerdict(response.text);
       if (verdict === 'PASS' || verdict === 'REVISE') result.verdict = verdict;
@@ -1254,6 +1321,7 @@ class Job {
           else log(name + ' passed.', 'success');
         } catch (e) {
           const classification = classifyCheck(r.baseline, n, check, e);
+          result.failedCheck = check;
           result.failureClass = classification;
           // Keep setup failures non-repairable by default. Only the metered
           // self-hosting profile can spend an already configured repair on
@@ -1345,6 +1413,8 @@ class Job {
       criteria: r.criteria,
       decisions: r.decisions,
       repairs: r.repairs,
+      recovery: r.feedback.filter(f => f.strategy).map(({ to, fromIds, attempt, strategy }) =>
+        ({ to, fromIds, attempt, strategy })),
       tokensUsed: r.tokensUsed,
       usagePartial: r.usagePartial,
       budgetLimit: r.budgetLimit,
