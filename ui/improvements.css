@@ -6,6 +6,13 @@
   min-width: 0;
 }
 .im-list { grid-template-columns: minmax(0, 1fr); }
+.im-list > .an-line select { width: min(100%, 246px); }
+.im-finding > .an-line > div { flex: 1 1 240px; min-width: 0; }
+.im-finding > .an-line > div small + h3 + small {
+  white-space: nowrap; text-overflow: ellipsis; overflow: hidden;
+  margin-top: 4px; direction: rtl; text-align: left;
+}
+.im-finding > .an-line > div small + h3 + small:hover { white-space: normal; direction: ltr; }
 .im-finding { overflow-wrap: anywhere; font-size: 14px; line-height: 1.55; }
 .im-finding h3 { margin: 4px 0 0; font-size: 18px; }
 .im-finding small, .im-measures { display: block; color: var(--muted); font-size: 13px; }

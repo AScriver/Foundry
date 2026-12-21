@@ -1,6 +1,7 @@
 import { execFile } from 'node:child_process';
 import { randomUUID, createHash } from 'node:crypto';
-import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
+import { writeState } from './state-file.mjs';
 import { rm } from 'node:fs/promises';
 import { join, isAbsolute, delimiter } from 'node:path';
 import { promisify } from 'node:util';
@@ -133,8 +134,7 @@ export class Delivery {
   }
   saveReceipt(id, receipt) {
     const file = join(this.engine.root, 'runs', id, 'delivery.json');
-    writeFileSync(file + '.tmp', JSON.stringify(receipt, null, 2));
-    renameSync(file + '.tmp', file);
+    writeState(file, receipt);
   }
   async reconcile(id, source, receipt) {
     const { pending } = receipt;

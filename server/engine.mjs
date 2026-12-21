@@ -2,7 +2,6 @@ import { createHash, randomUUID } from 'node:crypto';
 import {
   mkdirSync,
   writeFileSync,
-  renameSync,
   readFileSync,
   existsSync,
   readdirSync,
@@ -34,11 +33,8 @@ import { isSelfProject } from './self-project.mjs';
 import { verifyFoundry } from './host-check.mjs';
 import { verifiedPatch } from '../shared/blueprint.mjs';
 import { runUtility } from './nodes.mjs';
+import { writeState as store } from './state-file.mjs';
 
-function store(path, data) {
-  writeFileSync(path + '.tmp', JSON.stringify(data, null, 2));
-  renameSync(path + '.tmp', path);
-}
 const read = (path) => JSON.parse(readFileSync(path, 'utf8'));
 const now = () => new Date().toISOString();
 const ongoing = ['running', 'waiting', 'paused', 'stopping'];
@@ -255,6 +251,7 @@ export class FactoryEngine {
       queuedId,
       baseline,
       expectedRevision: sourceRevision,
+      expectedCheckout: snapshot?.checkout,
       status: 'running',
       started: now(),
       step: 0,
@@ -964,7 +961,10 @@ class Job {
         !r.expectedRevision || r.expectedRevision === workspace.revision,
         'Source changed since preflight. Check it again.',
       );
+      ensure(!r.expectedCheckout || workspace.checkout === r.expectedCheckout,
+        'The original project checkout was replaced. Rescan before starting an improvement.');
       this.cwd = workspace.cwd;
+      r.checkout = workspace.checkout;
       r.workspace = this.cwd;
       r.sourceRevision = workspace.revision;
     }

@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { promisify } from 'node:util';
-import { createPatch, prepareWorkspace, runCheck } from '../server/workspace.mjs';
+import { checkoutIdentity, createPatch, prepareWorkspace, runCheck } from '../server/workspace.mjs';
 
 const execute = promisify(execFile);
 async function git(cwd, ...args) {
@@ -29,6 +29,18 @@ async function fixture(t) {
   const starter = await prepareWorkspace(path.join(dir, 'starter'));
   return { dir, ...starter };
 }
+
+test('checkout identity follows commits but not a replacement clone with the same head', async (t) => {
+  const { cwd, dir } = await fixture(t);
+  const identity = await checkoutIdentity(cwd);
+  await git(cwd, 'commit', '--allow-empty', '-qm', 'next');
+  assert.equal(await checkoutIdentity(cwd), identity);
+  const old = path.join(dir, 'original');
+  await rename(cwd, old);
+  await git(dir, 'clone', '-q', '--no-local', old, cwd);
+  assert.equal(await git(cwd, 'rev-parse', 'HEAD'), await git(old, 'rev-parse', 'HEAD'));
+  assert.notEqual(await checkoutIdentity(cwd), identity);
+});
 
 test('starter passes its original tests but must change to pass the external scenarios', async (t) => {
   const { cwd, revision } = await fixture(t);

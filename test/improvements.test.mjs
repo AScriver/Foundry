@@ -4,7 +4,7 @@ import { createHash } from 'node:crypto';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { allNodes, configureFoundry, defaultConfig, routedTemplate } from '../shared/blueprint.mjs';
+import { allNodes, configureFoundry, defaultConfig, routedTemplate, setWorkspace } from '../shared/blueprint.mjs';
 import { Improvements } from '../server/improvements.mjs';
 import { edgesFor } from '../shared/graph.mjs';
 import { Operations } from '../server/operations.mjs';
@@ -393,6 +393,105 @@ test('reject a report-only destination before authorizing live work', async t =>
   const { tracker, target, act } = fixture(t);
   allNodes(target).find(n => n.type === 'output').patch = false;
   await assert.rejects(act('queue'), /patch artifact/);
+  assert.equal(tracker.queue.items.length, 0);
+});
+
+function projectFixture(t) {
+  const f = fixture(t);
+  const { engine, target, tracker, add } = f;
+  const source = join(engine.root, 'project');
+  const plain = setWorkspace(routedTemplate(), source, 'main');
+  allNodes(plain).find(n => n.id === 'tests').checks = ['changes', 'tests'];
+  Object.assign(target, plain, { fullVerification: false });
+  const record = (id, settings = {}) => {
+    add(id, 'live', target.id);
+    const r = engine.get(id);
+    Object.assign(r.factory, settings);
+    Object.assign(r, { status: 'completed', repairs: 1, sourceRevision: sha,
+      results: { tests: { status: 'completed', previous: {
+        status: 'failed', failureClass: 'regression', error: 'private error' } } } });
+    tracker.scan();
+  };
+  record('regression');
+  const current = () => tracker.list().items.find(i => i.evidence.some(e => e.id === 'regression'));
+  return { ...f, source, record, current,
+    act: (action, extra) => tracker.act({ ...current(), revision: 1, factoryId: target.id, action, ...extra }) };
+}
+
+test('one repaired project regression creates an isolated draft even when the run succeeds', async t => {
+  const { current, source, target, tracker, record, act, engine, open } = projectFixture(t);
+  const item = current();
+  assert.equal(item.scope, 'project');
+  assert.equal(item.source, source);
+  assert.equal(item.kind, 'rework');
+  assert.match(item.brief, /baseline.*Node tests.*ultimately completed/);
+  assert.doesNotMatch(JSON.stringify(item), /private|Foundry/);
+  record('second', { source: source + ' clone' });
+  record('different', { ref: 'other' });
+  assert.equal(tracker.list().items.filter(i => i.scope === 'project').length, 3);
+  assert.equal(current().count, 1);
+  assert.equal(tracker.queue.items.length, 0);
+  target.source += ' clone';
+  await assert.rejects(act('queue', { scope: 'self' }), /original project/);
+  target.source = source;
+  target.ref = 'other';
+  await assert.rejects(act('queue'), /original project/);
+  target.ref = 'main';
+  target.fullVerification = true;
+  await assert.rejects(act('queue'), /Git factory/);
+  target.fullVerification = false;
+  const checks = allNodes(target).find(n => n.id === 'tests');
+  checks.checks = ['changes'];
+  await assert.rejects(act('queue'), /project tests/);
+  checks.checks.push('tests');
+  await act('queue');
+  const task = current().task;
+  assert.equal(task.source, source);
+  assert.equal(task.scope, 'project');
+  assert.equal(task.ref, 'main');
+  assert.equal(task.sourceRevision, sha);
+  assert.equal(tracker.queue.running, false);
+  assert.equal(open().list().items.find(i => i.id === item.id).status, 'queued');
+  assert.equal(engine.history.length, 5);
+});
+
+test('project promotion uses matching checks, baseline and branch; a new correction reopens the same project only', async t => {
+  const f = projectFixture(t);
+  const { current, act, tracker, record, open, engine } = f;
+  await act('queue', { brief: 'Protect the original boundary.' });
+  const job = complete(f);
+  const { results } = job;
+  results.docsPatch = { status: 'skipped' };
+  results.review.matchedEdges = [{ from: 'tests' }];
+  results.classify.branch = 'no';
+  delete results.signoff.verification;
+  assert.equal(current().status, 'blocked');
+  job.baseline = { status: 'passed', results: [{ ok: true, nodeId: 'tests', check: 'tests' }] };
+  job.expectedRevision = sha;
+  assert.equal(current().status, 'eligible');
+  job.baseline.results[0].nodeId = 'wrong';
+  assert.equal(current().status, 'blocked');
+  job.baseline.results[0].nodeId = 'tests';
+  results.review.text = 'REVISE';
+  assert.equal(current().status, 'blocked');
+  results.review.text = 'PASS';
+  const promote = () => act('promote', { branch: 'foundry/prevent' });
+  const originalIdentity = tracker.identity;
+  tracker.identity = async () => true;
+  await assert.rejects(promote(), /self-maintenance/);
+  tracker.identity = originalIdentity;
+  await promote();
+  await act('close', { note: 'Regression guard verified' });
+  const lookup = () => open().list().items.find(i => i.id === current().id);
+  assert.equal(lookup().status, 'closed');
+  record('elsewhere', { source: engine.root + '-other' });
+  assert.equal(lookup().status, 'closed');
+  record('recurring');
+  assert.equal(lookup().status, 'draft');
+  assert.equal(lookup().history.at(-1).resolution.note, 'Regression guard verified');
+  assert.equal(lookup().history.at(-1).brief, 'Protect the original boundary.');
+  assert.notEqual(lookup().brief, 'Protect the original boundary.');
+  assert.equal(lookup().count, 2);
   assert.equal(tracker.queue.items.length, 0);
 });
 

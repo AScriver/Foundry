@@ -177,6 +177,19 @@ test('mixed JS, Python and .NET scans spot build requirements; docs-only changes
   assert.match((await preflightWorkspace(cwd, factory)).errors.join(), /writable outputs/);
 });
 
+test('Node command rejects a zero-pass default or TAP summary without changing other commands', async () => {
+  const check = (text, argv = ['node', '--test']) => verifyProjectCommand('.', argv, undefined, async () => text);
+  for (const prefix of ['#', 'ℹ']) {
+    const summary = (count, pass) => [prefix + ' tests ' + count, prefix + ' suites 0', prefix + ' pass ' + pass,
+      prefix + ' fail 0', prefix + ' skipped ' + (count - pass)].join('\r\n');
+    await assert.rejects(check(summary(0, 0)), { repairable: false });
+    await assert.rejects(check(summary(2, 0)), { repairable: false });
+    const passed = summary(0, 0) + '\n' + summary(2, 1);
+    assert.equal(await check(passed), passed);
+    assert.equal(await check(summary(0, 0), ['node', 'check.mjs']), summary(0, 0));
+  }
+});
+
 test('Python zero or skipped tests and missing prerequisites are not successful or repairable', async () => {
   for (const value of ['Ran 0 tests in 0.01s\nOK', 'Ran 1 test in 0.1s\nOK (skipped=1)', 'Python started.']) {
     await assert.rejects(

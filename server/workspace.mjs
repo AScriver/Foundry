@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { copyFile, lstat, mkdir, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
@@ -135,6 +135,14 @@ export async function resolveSource(source, ref = 'HEAD', signal) {
   return source ? revisionOf(await sourceRoot(source, signal), ref, signal) : 'starter-v1';
 }
 
+// Unlike HEAD, this stays stable across normal commits but changes when a
+// different clone takes over the same directory. Never send it to a worker.
+export async function checkoutIdentity(source) {
+  const root = await realpath(source);
+  const { dev, ino, birthtimeNs } = await lstat(path.join(root, '.git'), { bigint: true });
+  return createHash('sha256').update([root, dev, ino, birthtimeNs].join('\0')).digest('hex');
+}
+
 // The linked checkout may be on a different branch or have untracked files.
 export async function committedTests({ source, ref }) {
   const revision = await resolveSource(source, ref);
@@ -199,6 +207,7 @@ export async function prepareWorkspace(runDir, source = '', signal, ref = 'HEAD'
   const revision = root ? await revisionOf(root, ref, signal) : 'starter-v1';
   if (expectedRevision !== undefined && expectedRevision !== null && expectedRevision !== revision)
     throw new Error('Source revision changed since preflight. Scan again or select the original commit.');
+  const checkout = root ? await checkoutIdentity(root) : undefined;
   const project = root ? await snapshot(root, revision, signal) : null;
   const cwd = path.join(runDir, 'workspace');
   const repo = path.join(runDir, 'repository');
@@ -235,7 +244,7 @@ export async function prepareWorkspace(runDir, source = '', signal, ref = 'HEAD'
   const baseline = (await run(['rev-parse', 'HEAD'])).trim();
   await writeFile(path.join(runDir, 'baseline'), baseline, { flag: 'wx' });
   await writeFile(path.join(runDir, 'revision'), revision, { flag: 'wx' });
-  return { cwd, revision };
+  return { cwd, revision, checkout };
 }
 
 export async function inspectWorkspace(cwd, signal) {
@@ -333,6 +342,13 @@ function classifyCheckError(error) {
 export async function verifyProjectCommand(cwd, argv, signal, run = runProjectCommand) {
   try {
     const report = await run(cwd, argv, signal);
+    if (argv[0] === 'node' && argv.includes('--test')) {
+      // Both Node's default and TAP reporters can exit 0 when every test
+      // was skipped. Only use the final recognized summary, not test output.
+      const summaries = report.matchAll(/^([#ℹ]) tests \d+\r?\n\1 suites \d+\r?\n\1 pass (\d+)\r?$/gm);
+      if ([...summaries].at(-1)?.[2] === '0')
+        throw setupError('No passing Node tests. Check discovery, filters and skipped tests.\n' + report);
+    }
     if (argv[0] === 'python' && argv.some((arg, i) => arg === '-m' && argv[i + 1] === 'unittest')) {
       // Older Python versions return success for an empty discovery result.
       const total = Number(/^Ran (\d+) tests?\b/m.exec(report)?.[1]);

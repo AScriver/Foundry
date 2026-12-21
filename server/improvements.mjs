@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
+import { writeState } from './state-file.mjs';
 import { join } from 'node:path';
 import { byId, ensure, validText } from '../shared/blueprint.mjs';
 import { edgesFor } from '../shared/graph.mjs';
@@ -9,58 +10,76 @@ import { evaluateImprovement } from './improvement-evidence.mjs';
 import { StaleCandidateError } from './delivery.mjs';
 import { isSelfProject } from './self-project.mjs';
 import { preflight } from './preflight.mjs';
+import { checkoutIdentity } from './workspace.mjs';
 
-function checkTarget(factory, agents) {
-  ensure(factory?.source && factory.fullVerification === true && factory.requireApproval === true,
-    'Choose a Foundry Git factory with full verification and mandatory approval.');
-  const writer = n => n.type === 'agent' && byId(agents, n.agentId)?.access === 'workspace-write';
-  const lastWrite = factory.layers.findLastIndex(layer => layer.nodes.some(writer));
+function checkTarget(factory, agents, project) {
+  ensure(
+    factory?.source &&
+      factory.requireApproval === true &&
+      (project ? !factory.fullVerification : factory.fullVerification === true),
+    project
+      ? 'Choose a Git factory for this project with mandatory approval.'
+      : 'Choose a Foundry Git factory with full verification and mandatory approval.',
+  );
+  const writer = (n) => n.type === 'agent' && byId(agents, n.agentId)?.access === 'workspace-write';
+  const lastWrite = factory.layers.findLastIndex((layer) => layer.nodes.some(writer));
   const edges = edgesFor(factory);
   const routes = new Map();
-  for (const [index, layer] of factory.layers.entries()) for (const node of layer.nodes) {
-    // Mirror incomingFor: all-joins require every source, any-joins may use
-    // just one. Multiple edges from a single source are alternatives.
-    const incoming = edges.filter(e => e.to === node.id);
-    const alternatives = new Map();
-    for (const edge of incoming) {
-      if (!alternatives.has(edge.from)) alternatives.set(edge.from, []);
-      alternatives.get(edge.from).push(edge);
-    }
-    const groups = node.join === 'any' ? [incoming] : [...alternatives.values()];
-    const required = new Set();
-    for (const fact of ['write', 'review', 'changes', 'tests', 'approval']) {
-      const guarantees = edge => {
-        const prior = routes.get(edge.from);
-        return prior?.required.has(fact) ||
-          (['success', 'yes', 'no'].includes(edge.when) && prior?.passed.has(fact));
-      };
-      if (groups.some(group => group.length && group.every(guarantees))) required.add(fact);
-    }
-    const passed = new Set();
-    // Only a successful final writer can establish patch ancestry. A later
-    // layer alone doesn't make a parallel approval input review that patch.
-    if (index === lastWrite && writer(node)) passed.add('write');
-    if (index > lastWrite && required.has('write')) {
-      if (node.type === 'agent' && node.review && byId(agents, node.agentId)?.access === 'read-only')
-        passed.add('review');
-      if (node.type === 'check') {
-        if (node.checks.includes('changes')) passed.add('changes');
-        if (node.checks.some(c => ['tests', 'command'].includes(c))) passed.add('tests');
+  for (const [index, layer] of factory.layers.entries())
+    for (const node of layer.nodes) {
+      // Mirror incomingFor: all-joins require every source, any-joins may use
+      // just one. Multiple edges from a single source are alternatives.
+      const incoming = edges.filter((e) => e.to === node.id);
+      const alternatives = new Map();
+      for (const edge of incoming) {
+        if (!alternatives.has(edge.from)) alternatives.set(edge.from, []);
+        alternatives.get(edge.from).push(edge);
       }
+      const groups = node.join === 'any' ? [incoming] : [...alternatives.values()];
+      const required = new Set();
+      for (const fact of ['write', 'review', 'changes', 'tests', 'approval']) {
+        const guarantees = (edge) => {
+          const prior = routes.get(edge.from);
+          // The built-in docs classifier inspects the actual diff. Only its
+          // positive edge can exempt an ordinary project's documentation path.
+          if (project && fact === 'tests' && edge.when === 'yes' && prior?.docs) return true;
+          return (
+            prior?.required.has(fact) || (['success', 'yes', 'no'].includes(edge.when) && prior?.passed.has(fact))
+          );
+        };
+        if (groups.some((group) => group.length && group.every(guarantees))) required.add(fact);
+      }
+      const passed = new Set();
+      // Only a successful final writer can establish patch ancestry. A later
+      // layer alone doesn't make a parallel approval input review that patch.
+      if (index === lastWrite && writer(node)) passed.add('write');
+      if (index > lastWrite && required.has('write')) {
+        if (node.type === 'agent' && node.review && byId(agents, node.agentId)?.access === 'read-only')
+          passed.add('review');
+        if (node.type === 'check') {
+          if (node.checks.includes('changes')) passed.add('changes');
+          if (node.checks.some((c) => ['tests', 'command'].includes(c))) passed.add('tests');
+        }
+      }
+      if (node.type === 'gate') {
+        ensure(index > lastWrite && required.has('write'), 'Require an approval gate after implementation.');
+        ensure(required.has('review'), 'Require a blocking read-only reviewer on every approval route.');
+        ensure(
+          required.has('changes') && required.has('tests'),
+          'Require patch integrity and project tests on every approval route.',
+        );
+        passed.add('approval');
+      }
+      if (node.type === 'output') {
+        ensure(required.has('approval'), 'Require approval on every delivery route.');
+        ensure(
+          node.patch === true,
+          'Enable the patch artifact on the delivery node before queueing an improvement.',
+        );
+      }
+      const docs = required.has('write') && node.type === 'condition' && node.target === 'docs';
+      routes.set(node.id, { required, passed, docs });
     }
-    if (node.type === 'gate') {
-      ensure(index > lastWrite && required.has('write'), 'Require an approval gate after implementation.');
-      ensure(required.has('review'), 'Require a blocking read-only reviewer on every approval route.');
-      ensure(required.has('changes') && required.has('tests'),
-        'Require patch integrity and project tests on every approval route.');
-      passed.add('approval');
-    }
-    if (node.type === 'output') {
-      ensure(required.has('approval'), 'Require approval on every delivery route.');
-      ensure(node.patch === true, 'Enable the patch artifact on the delivery node before queueing an improvement.');
-    }
-    routes.set(node.id, { required, passed });
-  }
 }
 
 export class Improvements {
@@ -73,46 +92,99 @@ export class Improvements {
     this.inspect = services.preflight ?? preflight;
     this.file = join(engine.root, 'improvements.json');
     this.items = existsSync(this.file) ? JSON.parse(readFileSync(this.file, 'utf8')) : [];
+    // Before project improvements every authorizable task was self maintenance.
+    for (const item of this.items) {
+      if (item.scope) continue;
+      const evidence = engine.history.find((r) => item.evidence.some((e) => e.id === r.id));
+      item.scope = !item.task && evidence && !engine.get(evidence.id).factory.source ? 'sample' : 'self';
+    }
     this.seen = new Map();
     this.scan();
   }
 
   save(items) {
-    writeFileSync(this.file + '.tmp', JSON.stringify(items, null, 2));
-    renameSync(this.file + '.tmp', this.file);
+    writeState(this.file, items);
     this.items = items;
   }
 
   scan() {
-    const pending = this.engine.history.filter(r => r.mode === 'live' && r.finished &&
-      this.seen.get(r.id) !== r.finished);
+    const pending = this.engine.history.filter(
+      (r) => r.mode === 'live' && r.finished && this.seen.get(r.id) !== r.finished,
+    );
     if (!pending.length) return;
     const items = structuredClone(this.items);
+    const selfEvidence = new Set(
+      items.filter((i) => i.scope === 'self').flatMap((i) => i.evidence.map((e) => e.id)),
+    );
     let changed = false;
     for (const record of pending) {
       const run = this.engine.get(record.id);
-      for (const signal of improvementSignals(run)) {
-        const factoryId = run.factory.id;
-        let item = items.find(i => i.kind === signal.kind && i.factoryId === factoryId);
+      const { id: factoryId, source, ref } = run.factory;
+      // The original inbox only supported maintenance of this installation.
+      // Preserve its existing evidence and receipts, including older runs that
+      // predate fullVerification. Never reinterpret a saved self task as a project edit.
+      const scope = !source
+        ? 'sample'
+        : run.factory.fullVerification || selfEvidence.has(run.id)
+          ? 'self'
+          : 'project';
+      const project = scope === 'project';
+      for (const signal of improvementSignals(run, project)) {
+        let item = items.find(
+          (i) =>
+            i.kind === signal.kind &&
+            i.factoryId === factoryId &&
+            i.scope === scope &&
+            (!project || (i.source === source && i.ref === ref && i.checkout === run.checkout)),
+        );
         if (!item) {
           const { evidence, ...draft } = signal;
-          item = { ...draft, id: randomUUID(), factoryId, factoryName: run.factory.name,
-            evidence: [], history: [], version: 0 };
+          item = {
+            ...draft,
+            id: randomUUID(),
+            factoryId,
+            factoryName: run.factory.name,
+            scope,
+            ...(project ? { source, ref, checkout: run.checkout } : {}),
+            evidence: [],
+            history: [],
+            version: 0,
+          };
           items.push(item);
         }
-        const previous = item.evidence.find(e => e.id === run.id);
+        const previous = item.evidence.find((e) => e.id === run.id);
         if (previous?.finished === run.finished) continue;
         const { workMs, waitMs, tokens, partial, retries, repairs } = summarizeRun(run);
         const metrics = { workMs, waitMs, tokens, partial, retries, repairs };
-        const evidence = { id: run.id, finished: run.finished, status: run.status, detail: signal.evidence, metrics };
-        const repeatedWork = previous && item.kind === 'rework' &&
+        const evidence = {
+          id: run.id,
+          finished: run.finished,
+          status: run.status,
+          detail: signal.evidence,
+          metrics,
+          ...(project ? { sourceRevision: run.sourceRevision } : {}),
+        };
+        const repeatedWork =
+          previous &&
+          item.kind === 'rework' &&
           (retries > previous.metrics.retries || repairs > previous.metrics.repairs);
         if (previous) Object.assign(previous, evidence);
         else item.evidence.push(evidence);
         // A resume reuses the run ID. Its summary still includes earlier attempts:
         // refresh one row, but don't treat recovery as another failed run.
         if (item.resolution && (!previous || run.status === 'failed' || repeatedWork)) {
-          item.history.push({ resolution: item.resolution, task: item.task });
+          item.history.push({
+            resolution: item.resolution,
+            task: item.task,
+            ...(project ? { brief: item.brief, criteria: item.criteria } : {}),
+          });
+          if (project) {
+            // A repeated symptom is not proof of the same defect. Never
+            // propose replaying the old, already-delivered instructions.
+            item.title = signal.title;
+            item.brief = signal.brief;
+            item.criteria = signal.criteria;
+          }
           delete item.resolution;
           delete item.task;
         }
@@ -125,15 +197,19 @@ export class Improvements {
   }
 
   tracks(queuedId) {
-    return !!queuedId && this.items.some(i => i.task?.queuedId === queuedId ||
-      i.history.some(h => h.task?.queuedId === queuedId));
+    return (
+      !!queuedId &&
+      this.items.some((i) => i.task?.queuedId === queuedId || i.history.some((h) => h.task?.queuedId === queuedId))
+    );
   }
 
   retryRequest(data) {
     const { queuedId } = this.engine.get(data.id);
     if (this.tracks(queuedId)) {
-      ensure(this.items.some(i => !i.resolution && i.task?.queuedId === queuedId),
-        'This improvement attempt was superseded or resolved.');
+      ensure(
+        this.items.some((i) => !i.resolution && i.task?.queuedId === queuedId),
+        'This improvement attempt was superseded or resolved.',
+      );
       ensure(!this.busy, 'Another improvement action is in progress.');
     }
     // Engine dispatch publishes the running attempt synchronously, so a
@@ -141,25 +217,36 @@ export class Improvements {
     return this.engine.retryRequest(data);
   }
 
-  candidate(task) {
-    const queued = this.queue.items.find(q => q.id === task.queuedId);
-    const records = this.engine.history.filter(r => r.queuedId === task.queuedId);
-    if (records.length > 1) return {
-      status: 'blocked', editable: !queued && records.every(r => r.finished),
-      runIds: records.map(r => r.id),
-      blockers: ['Multiple runs share this queue entry. Finish all runs before authorizing a replacement.'],
-    };
+  candidate(task, project) {
+    const queued = this.queue.items.find((q) => q.id === task.queuedId);
+    const records = this.engine.history.filter((r) => r.queuedId === task.queuedId);
+    if (records.length > 1)
+      return {
+        status: 'blocked',
+        editable: !queued && records.every((r) => r.finished),
+        runIds: records.map((r) => r.id),
+        blockers: ['Multiple runs share this queue entry. Finish all runs before authorizing a replacement.'],
+      };
     const [record] = records;
-    if (!record) return queued
-      ? { status: 'queued', blockers: queued.blocked ? [queued.blocked] : [] }
-      : { status: 'removed', editable: true };
+    if (!record)
+      return queued
+        ? { status: 'queued', blockers: queued.blocked ? [queued.blocked] : [] }
+        : { status: 'removed', editable: true };
     const run = this.engine.get(record.id);
-    const { eligible, blockers, metrics, patchId } = evaluateImprovement(run);
+    const { eligible, blockers, metrics, patchId } = evaluateImprovement(run, project);
     const candidate = { runId: record.id, outcome: run.status, metrics, blockers, patchId };
     if (!run.finished) return { ...candidate, status: run.status, blockers: [] };
-    if (run.queuedId !== task.queuedId || run.factory.id !== task.factoryId ||
-        run.factory.source !== task.source || run.revision !== task.revision ||
-        run.sourceRevision !== task.sourceRevision)
+    if (
+      run.queuedId !== task.queuedId ||
+      run.factory.id !== task.factoryId ||
+      run.factory.source !== task.source ||
+      run.revision !== task.revision ||
+      run.sourceRevision !== task.sourceRevision ||
+      (project &&
+        (task.scope !== 'project' ||
+          run.factory.ref !== task.ref ||
+          (task.checkout && run.checkout !== task.checkout)))
+    )
       blockers.push('Candidate does not match the frozen task and source revision.');
     if (!blockers.length) {
       try {
@@ -171,8 +258,18 @@ export class Improvements {
       }
     }
     const receipt = this.delivery.receipt(record.id);
-    if (receipt.pending) return { ...candidate, status: 'blocked', editable: false,
-      blockers: [...blockers, 'Local branch creation is unconfirmed. Verify ' + receipt.pending.branch + ' and restart Foundry to reconcile.'] };
+    if (receipt.pending)
+      return {
+        ...candidate,
+        status: 'blocked',
+        editable: false,
+        blockers: [
+          ...blockers,
+          'Local branch creation is unconfirmed. Verify ' +
+            receipt.pending.branch +
+            ' and restart Foundry to reconcile.',
+        ],
+      };
     if (!receipt.commit && task.deliveryBlocker) blockers.push(task.deliveryBlocker);
     if (receipt.commit && (receipt.patchId !== patchId || !receipt.branch))
       blockers.push('Delivery receipt does not match this patch.');
@@ -182,14 +279,19 @@ export class Improvements {
   }
 
   view(item) {
-    const state = item.task ? this.candidate(item.task) : { status: 'draft', editable: true };
+    const state = item.task
+      ? this.candidate(item.task, item.scope === 'project')
+      : { status: 'draft', editable: true };
     if (item.resolution) Object.assign(state, { status: item.resolution.status, editable: false });
     return { ...item, ...state, count: item.evidence.length };
   }
 
   list() {
-    return { items: this.items.map(item => this.view(item)), running: this.queue.running,
-      revision: this.engine.config.revision };
+    return {
+      items: this.items.map((item) => this.view(item)),
+      running: this.queue.running,
+      revision: this.engine.config.revision,
+    };
   }
 
   async enqueue(item, { factoryId, brief, criteria, revision }, update) {
@@ -197,25 +299,48 @@ export class Improvements {
     ensure(!this.queue.running, 'Pause the queue first.');
     ensure(revision === config.revision, 'Configuration changed. Reload Foundry.');
     const factory = byId(config.factories, factoryId);
-    checkTarget(factory, config.agents);
-    ensure(await this.identity({ installation: this.installation, source: factory.source }),
-      'Select a local Foundry worktree.');
-    const report = await this.inspect(factory, { installation: this.installation,
-      runRoot: join(this.engine.root, 'runs'), baseline: true });
-    ensure(report.ok && report.baseline?.status === 'passed' && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(report.revision),
-      report.errors?.join(' ') || 'A passing baseline on a Git revision is required.');
-    const entry = await this.queue.prepare({ factoryId, brief, criteria, revision, mode: 'live',
-      sourceRevision: report.revision }, config, report.baseline);
-    ensure(!this.queue.running && this.engine.config.revision === revision,
-      'Queue started or configuration changed. Review again.');
+    const project = item.scope === 'project';
+    ensure(item.scope !== 'sample', 'Sample findings are for practice. Choose a Git project for delivery.');
+    checkTarget(factory, config.agents, project);
+    await this.checkSource(item, factory);
+    const report = await this.inspect(factory, {
+      installation: this.installation,
+      runRoot: join(this.engine.root, 'runs'),
+      baseline: true,
+    });
+    ensure(
+      report.ok && report.baseline?.status === 'passed' && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(report.revision),
+      report.errors?.join(' ') || 'A passing baseline on a Git revision is required.',
+    );
+    const entry = await this.queue.prepare(
+      { factoryId, brief, criteria, revision, mode: 'live', sourceRevision: report.revision },
+      config,
+      report.baseline,
+    );
+    if (project) entry.snapshot.checkout = item.checkout;
+    ensure(
+      !this.queue.running && this.engine.config.revision === revision,
+      'Queue started or configuration changed. Review again.',
+    );
     const state = this.view(item);
     ensure(state.editable, 'Candidate is active again.');
     // Write ahead: a crash before append looks like a removed task, never an orphan dispatch.
     const previous = this.items;
     update({
-      brief, criteria,
-      history: item.task ? [...item.history, { task: item.task, runId: state.runId, runIds: state.runIds }] : item.history,
-      task: { queuedId: entry.id, factoryId, revision, source: factory.source, sourceRevision: report.revision },
+      brief,
+      criteria,
+      history: item.task
+        ? [...item.history, { task: item.task, runId: state.runId, runIds: state.runIds }]
+        : item.history,
+      task: {
+        queuedId: entry.id,
+        factoryId,
+        factoryName: factory.name,
+        revision,
+        source: factory.source,
+        sourceRevision: report.revision,
+        ...(project ? { scope: 'project', ref: factory.ref, checkout: item.checkout } : {}),
+      },
     });
     try {
       this.queue.append([entry]);
@@ -223,6 +348,25 @@ export class Improvements {
       if (!this.queue.items.includes(entry)) this.save(previous);
       throw error;
     }
+  }
+
+  async checkSource(item, target) {
+    const project = item.scope === 'project';
+    if (project)
+      ensure(
+        item.source === target.source && item.ref === target.ref,
+        'Select the original project repository and ref. Do not redirect an improvement.',
+      );
+    if (project && item.checkout)
+      ensure(
+        (await checkoutIdentity(target.source)) === item.checkout,
+        'The original project checkout was replaced. Inspect the new project separately.',
+      );
+    const self = await this.identity({ installation: this.installation, source: target.source });
+    ensure(
+      project ? self === false : self === true,
+      project ? 'Foundry worktrees require the self-maintenance workflow.' : 'Select a local Foundry worktree.',
+    );
   }
 
   async act(data) {
@@ -233,39 +377,62 @@ export class Improvements {
       const item = byId(this.items, data.id);
       ensure(item && item.version === data.version, 'Finding changed. Refresh Improvements.');
       const state = this.view(item);
-      const update = changes => {
+      const update = (changes) => {
         const current = byId(this.items, item.id);
         ensure(current.version === item.version, 'New evidence arrived. Refresh Improvements.');
-        this.save(this.items.map(i => i === current ? { ...i, ...changes, version: i.version + 1 } : i));
+        this.save(this.items.map((i) => (i === current ? { ...i, ...changes, version: i.version + 1 } : i)));
       };
       const { action, brief, criteria, note } = data;
       if (action === 'promote') {
         ensure(state.status === 'eligible', state.blockers?.join(' ') || 'No eligible candidate.');
-        ensure(data.patchId === state.patchId && data.runId === state.runId, 'Candidate changed. Refresh Improvements.');
-        ensure(await this.identity({ installation: this.installation, source: item.task.source }),
-          'The candidate source is not a local Foundry worktree.');
+        ensure(
+          data.patchId === state.patchId && data.runId === state.runId,
+          'Candidate changed. Refresh Improvements.',
+        );
+        await this.checkSource(item, item.task);
         const fresh = this.view(item);
-        ensure(fresh.status === 'eligible' && fresh.patchId === data.patchId && fresh.runId === data.runId,
-          fresh.blockers?.join(' ') || 'Candidate changed.');
+        ensure(
+          fresh.status === 'eligible' && fresh.patchId === data.patchId && fresh.runId === data.runId,
+          fresh.blockers?.join(' ') || 'Candidate changed.',
+        );
         // Delivery owns the durable receipt; read it back even after an interrupted response.
         try {
-          await this.delivery.perform({ id: fresh.runId, action: 'branch', branch: data.branch,
-            title: item.title, patchId: fresh.patchId });
+          await this.delivery.perform({
+            id: fresh.runId,
+            action: 'branch',
+            branch: data.branch,
+            title: item.title,
+            patchId: fresh.patchId,
+          });
         } catch (error) {
           // Preserve evidence scanned during Git checks. Branch naming errors remain retryable.
           if (error instanceof StaleCandidateError) {
-            this.save(this.items.map(i => i.task?.queuedId === item.task.queuedId
-              ? { ...i, version: i.version + 1, task: { ...i.task, deliveryBlocker: error.message } }
-              : i));
+            this.save(
+              this.items.map((i) =>
+                i.task?.queuedId === item.task.queuedId
+                  ? { ...i, version: i.version + 1, task: { ...i.task, deliveryBlocker: error.message } }
+                  : i,
+              ),
+            );
           }
           throw error;
         }
       } else if (action === 'close') {
         ensure(state.status === 'branch-ready', 'Create a verified local branch before closing.');
-        ensure(data.runId === state.runId && data.patchId === state.patchId, 'Candidate changed. Refresh Improvements.');
+        ensure(
+          data.runId === state.runId && data.patchId === state.patchId,
+          'Candidate changed. Refresh Improvements.',
+        );
         validText(note, 'Validation note', 4000);
-        update({ resolution: { status: 'closed', time: new Date().toISOString(), note: note.trim(),
-          receipt: state.receipt, runId: state.runId } });
+        update({
+          resolution: {
+            status: 'closed',
+            time: new Date().toISOString(),
+            note: note.trim(),
+            receipt: state.receipt,
+            runId: state.runId,
+          },
+        });
       } else {
         ensure(state.editable, 'This improvement is frozen.');
         if (action === 'dismiss') {

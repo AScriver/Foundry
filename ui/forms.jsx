@@ -335,10 +335,16 @@ export function FactoryForm({ config, factory, close, save, create }) {
           <option value="git">Local Git project · Committed files</option>
         </select>
       </Field>
-      <button type="button" disabled={settingUp} onClick={useFoundry}>
-        {settingUp ? 'Preparing worktree…' : 'Use this Foundry'}
-      </button>
+      <details>
+        <summary>Optional · Maintain Foundry itself</summary>
+        <small>For other projects use Local Git project and Scan project. This shortcut selects this installation and replaces check suites with Foundry checks.</small>
+        <button type="button" disabled={settingUp} onClick={useFoundry}>
+          {settingUp ? 'Preparing worktree…' : 'Use this Foundry'}
+        </button>
+      </details>
       {setupError && <Problem message={setupError} />}
+      {project && draft.fullVerification && source.trim() !== draft.source &&
+        <Info>This profile still runs Foundry checks. For a different repository, start with New factory → Routed delivery and scan the project. Changing only the path does not replace checks.</Info>}
       {project ? (
         <>
           <div className="cols factory-source">

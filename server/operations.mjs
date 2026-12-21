@@ -1,15 +1,12 @@
 import { randomUUID } from 'node:crypto';
-import { existsSync, readFileSync, writeFileSync, mkdirSync, renameSync, readdirSync } from 'node:fs';
+import { existsSync, readFileSync, mkdirSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { allNodes, byId, ensure, validateStart, validText } from '../shared/blueprint.mjs';
 import { benchmarkPair, validateCases } from '../shared/benchmarks.mjs';
+import { writeState as save } from './state-file.mjs';
 import { resolveSource } from './workspace.mjs';
 
 const read = (path) => JSON.parse(readFileSync(path, 'utf8'));
-const save = (path, value) => {
-  writeFileSync(path + '.tmp', JSON.stringify(value, null, 2));
-  renameSync(path + '.tmp', path);
-};
 const now = () => new Date().toISOString();
 export function userTask(body) {
   const { factoryId, revision, brief, criteria, mode, sourceRevision } = body;

@@ -30,6 +30,16 @@ The [DoD DevSecOps fundamentals, pp. 9–11](https://dl.dod.cyber.mil/wp-content
 
 **Routed delivery** adds a classification layer and separates code review from verification. The classifier reads changed paths, not an agent's claim about what it changed. The code and documentation paths are mutually exclusive; the review uses an Any join. A failed check can return to the writer; it cannot satisfy the delivery gate by following a diagnostic edge. Both examples keep patch export separate from the later decision to create a review branch or publish a draft PR.
 
+## Where a correction belongs
+
+[Lauren Tan’s AI Engineer CODE talk](https://ai.engineer/code/2026/talks/lauren-tan) argues for changing the project’s interfaces, architecture and executable checks so the same mistake is harder to repeat. Repeated automation only helps when the underlying verification is useful. Foundry keeps three jobs distinct:
+
+- **Deliver a feature** in the chosen repository through the visual workflow.
+- **Strengthen that project** after a failed check, reviewer correction or repair. Examine the actual run, define the invariant, then verify a change in the same repository. Verify behavior, not just an agent's claim. Findings are grouped by factory, checkout, ref and symptom category, not diagnosed root cause.
+- **Maintain Foundry** with an explicit self-targeting profile. Only this path needs Foundry's own build and host test suite. A Python project, for instance, can rely on its own configured Python checks.
+
+The trigger is a finished local live run. Findings, history and recurrence are automatic; changing code, authorizing spending and promoting the reviewed patch are distinct operator decisions. This is an implementation of those principles, not a reproduction of Tan's infrastructure.
+
 ## Why these choices
 
 | Documented example | What carries over | What does not |
